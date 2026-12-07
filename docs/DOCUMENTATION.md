@@ -56,6 +56,10 @@ Week 0 (infrastructure only; no business features yet):
 - Database migrations are embedded in the API binary and applied at startup.
 - CI on every push and PR: Rust fmt/clippy/tests against a real Postgres; Python ruff/pytest.
 
+Week 1:
+
+- Synthetic data generator (`tools/datagen`): orders, gateway settlement report and bank statement in realistic Indian formats. It injects 7 anomaly types at configurable rates, writes `ground_truth.csv` and adds malformed rows listed in `malformed.csv`. Seeded and reproducible ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
+
 ## 4. Architecture
 
 <!-- TODO (as components are built):
@@ -115,7 +119,22 @@ The API waits for Postgres to be healthy (compose `service_healthy`), applies th
 
 ### 7.4 Fee validation
 
-<!-- TODO: Formula (gross × MDR + 18% GST on fee), where rounding happens and which rule, tolerance, a worked example in paise. -->
+<!-- TODO (week 2): tolerance, and how the recon engine applies the check. -->
+
+**Rounding rule** (already used by the data generator, `tools/datagen/src/datagen/rules.py`). All in integer paise, rounded **half-up, once per transaction**:
+
+```
+fee = round_half_up(gross_paise × mdr_bps / 10 000)
+gst = round_half_up(fee × 18 / 100)
+net = gross − fee − gst
+```
+
+Worked example: ₹1,499.00 by card at 200 bps.
+- fee = 149 900 × 200 / 10 000 = 2 998 paise (₹29.98)
+- gst = 2 998 × 18 / 100 = 539.64, rounded half-up to 540 paise (₹5.40)
+- net = 149 900 − 2 998 − 540 = 146 362 paise (₹1,463.62)
+
+Refunds carry no fee and no GST (the gateway keeps the fee on the original payment).
 
 ### 7.5 Exceptions workflow
 
@@ -211,6 +230,12 @@ uv sync
 uv run ruff check . && uv run ruff format --check . && uv run pytest
 ```
 
+**Generate a dataset** (written to `data/`, which is git-ignored):
+
+```sh
+uv run datagen --orders 100000 --days 30 --seed 42 --out data/bench-100k
+```
+
 **Add a migration:** `cd services/recon-engine && sqlx migrate add <name>`. The new file is picked up on the next build (`build.rs`) and applied at the next startup.
 
 ## 11. Testing strategy
@@ -226,12 +251,62 @@ uv run ruff check . && uv run ruff format --check . && uv run pytest
 ## 12. Evaluation methodology
 
 <!-- TODO:
-- How the synthetic data generator works and its parameters.
-- Anomaly catalogue and injection rates.
-- Ground-truth file format.
-- Metric definitions (match the Metrics table in BUILD_PLAN.md).
-- How the invoice test set was built (synthetic + masked real).
+- Metric definitions (match the Metrics table in BUILD_PLAN.md), once the eval script exists (week 2).
+- How the invoice test set was built (synthetic + masked real) (week 4).
 -->
+
+### 12.1 Synthetic data generator (`tools/datagen`)
+
+All data is **simulated**. The generator is seeded: the same arguments always produce byte-identical files, which the tests check.
+
+```sh
+uv run datagen --orders 100000 --days 30 --seed 42 --out data/bench-100k
+#   [--refund-rate 0.03] [--utr-missing-rate 0.10] [--malformed-rate 0.001]
+#   [--anomaly-rate TYPE=RATE ...] [--no-anomalies] [--start-date 2026-11-01]
+```
+
+**Pipeline:**
+```
+make_orders → make_settlement_lines → inject_line_anomalies → assign_batches
+→ inject_bank_anomalies → make_bank_rows → write (+ malformed copies)
+```
+
+**Model:**
+
+| Aspect | Value |
+|---|---|
+| Orders | N spread uniformly over D days (IST), whole-rupee amounts, log-normal around ₹800, clipped to ₹49–₹50,000 |
+| Payment methods | UPI 60%, card 25%, netbanking 10%, wallet 5%; exactly one payment per order |
+| Contracted MDR | UPI 0, card 200 bps, netbanking 190 bps, wallet 180 bps; 18% GST on the fee ([§7.4](#74-fee-validation)) |
+| Settlement lag | UPI T+1, others T+2, in calendar days (no bank holidays) |
+| Refunds | `--refund-rate` of orders (default 3%): 40% full, 60% partial; 1 h – 5 days after the order. Refunds settle as negative lines the day after; the gateway keeps its fee. |
+| Batches | One per settlement day: `settlement_id` `setl_YYYYMMDD_01` and a 16-character UTR |
+| Bank | One row per batch equal to its net: a credit (`NEFT CR-DEMOPG PAYMENTS PVT LTD`), or a refund-recovery debit when the batch is net negative (only at the end of the window, after orders stop but refunds keep settling). The UTR is blank on `--utr-missing-rate` of these rows (default 10%; not an anomaly). Noise debits (rent on the 5th, payroll on the last day, vendors on ~30% of days) are sized relative to the average daily credit. Opening balance ₹5,00,000. |
+
+**Anomaly catalogue.** A rate is the share of the type's eligible population, and the count is exact (`round(rate × population)`). Each entity gets **at most one** anomaly, so every exception maps to exactly one cause.
+
+| Type | Population | Default rate | Injection | `delta_paise` |
+|---|---|---|---|---|
+| `missing_settlement` | orders without refunds | 0.5% | payment line removed | order amount |
+| `excess_fee` | orders without refunds, MDR > 0 | 0.5% | +50–150 bps over contract; net reduced | (fee+GST) charged − expected |
+| `duplicate_refund` | refunded orders | 2% | second refund line with a new `txn_id`, settling 0–2 days after the first | refund amount |
+| `delayed_settlement` | orders without refunds | 0.5% | settles T+4 to T+7 | 0 (lag in `detail`) |
+| `partial_payment` | orders without refunds | 0.5% | settlement gross 10–50% below the order amount | shortfall |
+| `batch_mismatch` | batches with positive net | 10% | bank credit ± up to 1% of the batch (≥ ₹1) | \|difference\| |
+| `orphan_bank_credit` | number of batches | 10% | extra gateway-style credit on a real batch day; unused UTR, or blank at the UTR-missing rate | credit amount |
+
+Batch-level rates are higher because there is only one batch per day: 30 days gives about 36 batches.
+
+**`ground_truth.csv`** columns: `anomaly_id, anomaly_type, order_id, payment_id, txn_id, settlement_id, bank_ref, bank_date, delta_paise, detail`. `delta_paise` is always ≥ 0, and the direction is given in `detail`. Bank-level anomalies are identified by `bank_ref`, or by `bank_date` + amount when the UTR is blank.
+
+**Malformed rows** (`--malformed-rate`, default 0.1% per file) are *extra* corrupted copies of real rows, placed right after the original. Corrupting the real rows instead would change the reconciliation itself. Defects: `bad_date` (e.g. 31 Feb), `bad_amount` (letter O for zero), `missing_column`, `too_many_decimals`. Each is listed in **`malformed.csv`** (`file, line_no, defect`; line 1 is the header).
+
+**Tests** (`tools/datagen/tests`):
+- clean-data invariants;
+- for each anomaly type, every labelled case is really present and no unlabelled case exists;
+- exact counts, and at most one anomaly per entity;
+- malformed rows: exactly the lines listed are invalid;
+- byte-identical output for the same seed.
 
 ## 13. Results
 
@@ -252,6 +327,12 @@ uv run ruff check . && uv run ruff format --check . && uv run pytest
 | 3 | `/health` checks the database (`SELECT 1`), returning 503 if it fails | Liveness only (always 200) | Proves the API↔Postgres wiring works; a process that is up but can't reach its database is not healthy. Response time is bounded by the 3 s pool acquire timeout. | 2026-12-07 |
 | 4 | uv workspace for all Python code | venv + pip with requirements files | One lockfile, fast installs, one tool for env, lock and run. Costs one extra install. | 2026-12-07 |
 | 5 | sqlx 0.9 on the latest stable Rust, toolchain not pinned | Pin rustc 1.91 with `rust-toolchain.toml` and stay on sqlx 0.8 | Start on the current sqlx major instead of migrating later. sqlx-cli 0.9.1 refused to install on rustc 1.91 (needs ≥ 1.94), so the toolchain was updated. Trade-off: CI's `stable` can be newer than the local toolchain, so new clippy lints may appear in CI first; fix is `rustup update`. See J-001. | 2026-12-07 |
+| 6 | Realistic Indian input formats, one per source, with fictional names (gateway "DemoPG") | Simplified clean formats (ISO dates, paise, UTR always present) | Ingestion has to handle real messiness: Indian digit grouping, DD/MM/YYYY, blank UTRs, IST offsets. Better interview material. Sub-choices: bank debit/credit in separate columns; settlement report as one file with one row per transaction; refunds inline in orders. | 2026-12-07 |
+| 7 | Bank row natural key = SHA-256 of (account, value date, narration, ref, debit, credit, **closing balance**) | Fingerprint + occurrence count within the file; no row-level dedup | Bank rows have no id and UTR is often blank. The running balance changes after every row, so two genuinely identical payments still get different keys, while the same row in an overlapping statement gets the same key. Relies on the bank exporting a balance column. | 2026-12-07 |
+| 8 | Typed table per source + `imports` / `import_errors`, unique natural keys | Raw JSONB staging, then typed tables | Constraints enforce correctness at the database; matcher SQL stays simple and indexable. Cost: a parser bug fix needs the file re-uploaded. | 2026-12-07 |
+| 9 | Week 1 bulk insert = batched `INSERT … SELECT FROM UNNEST(…) ON CONFLICT DO NOTHING` | Row-by-row INSERT; COPY via staging table | A reasonable baseline that also handles natural-key dedup in one statement. Week 3's COPY then gives an honest before/after number. | 2026-12-07 |
+| 10 | Generator: a net-negative batch becomes a bank **debit** ("refund recovery") | No bank row for non-positive batches | At the end of the window only refunds settle, so batches go negative; with no bank row, the matcher would raise false "unmatched batch" exceptions. Now every batch has exactly one bank row equal to its net. Found by a failing invariant test; see J-002. | 2026-12-07 |
+| 11 | Anomaly counts are exact (`round(rate × population)`), with at most one anomaly per entity | Independent coin flip per entity | Exact counts make tests deterministic, and one cause per entity makes precision/recall unambiguous. | 2026-12-07 |
 
 ## 15. Security and privacy
 

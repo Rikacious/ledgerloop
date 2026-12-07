@@ -1,7 +1,9 @@
-"""Generate a clean, internally consistent dataset: orders -> settlement lines -> batches -> bank.
+"""Generate a dataset: orders -> settlement lines -> batches -> bank, with injected anomalies.
 
-All randomness comes from one `random.Random(seed)`, consumed in a fixed order, so the same
-config always produces byte-identical files.
+Pipeline (each stage consumes the same `random.Random(seed)` in a fixed order, so the same
+config always produces byte-identical files):
+    make_orders -> make_settlement_lines -> inject_line_anomalies -> assign_batches
+    -> inject_bank_anomalies -> make_bank_rows
 
 Simplifications (documented in DOCUMENTATION.md section 12):
 - one gateway ("DemoPG"), one bank account, one settlement batch per calendar day;
@@ -13,24 +15,28 @@ Simplifications (documented in DOCUMENTATION.md section 12):
 
 import random
 from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
 from itertools import groupby
 
+from datagen.anomalies import (
+    DEFAULT_RATES,
+    Anomaly,
+    OrphanCredit,
+    inject_bank_anomalies,
+    inject_line_anomalies,
+)
 from datagen.model import BankRow, Batch, Order, Refund, SettlementLine
-from datagen.money import div_round_half_up
+from datagen.rules import (
+    GATEWAY_DEBIT_NARRATION,
+    GATEWAY_NARRATION,
+    IST,
+    METHOD_WEIGHTS,
+    METHODS,
+    SETTLEMENT_LAG_DAYS,
+    expected_fee,
+)
 
-IST = timezone(timedelta(hours=5, minutes=30))
-
-METHODS = ("upi", "card", "netbanking", "wallet")
-METHOD_WEIGHTS = (60, 25, 10, 5)
-# Contracted merchant discount rate, in basis points (1 bps = 0.01%).
-MDR_BPS = {"upi": 0, "card": 200, "netbanking": 190, "wallet": 180}
-SETTLEMENT_LAG_DAYS = {"upi": 1, "card": 2, "netbanking": 2, "wallet": 2}
-GST_ON_FEE_PERCENT = 18
-
-GATEWAY_NARRATION = "NEFT CR-DEMOPG PAYMENTS PVT LTD"
-GATEWAY_DEBIT_NARRATION = "NEFT DR-DEMOPG PAYMENTS REFUND RECOVERY"
 VENDORS = (
     "NEFT DR-KAVYA PACKAGING",
     "NEFT DR-RAPIDSHIP LOGISTICS",
@@ -48,32 +54,49 @@ class Config:
     refund_rate: float = 0.03
     utr_missing_rate: float = 0.10
     opening_balance_paise: int = 5_00_000_00  # Rs 5,00,000.00
+    anomaly_rates: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_RATES))
 
 
 @dataclass(slots=True)
 class Dataset:
+    seed: int
     orders: list[Order]
     settlement_lines: list[SettlementLine]
     batches: list[Batch]
     bank_rows: list[BankRow]
-
-
-def expected_fee(gross_paise: int, method: str) -> tuple[int, int]:
-    """Contracted (fee, gst_on_fee) in paise for a payment. The project's single rounding rule."""
-    fee = div_round_half_up(gross_paise * MDR_BPS[method], 10_000)
-    gst = div_round_half_up(fee * GST_ON_FEE_PERCENT, 100)
-    return fee, gst
+    ground_truth: list[Anomaly]
 
 
 def generate(config: Config) -> Dataset:
     if config.n_orders <= 0 or config.days <= 0:
         raise ValueError("n_orders and days must be positive")
+    unknown = set(config.anomaly_rates) - set(DEFAULT_RATES)
+    if unknown:
+        raise ValueError(f"unknown anomaly types: {sorted(unknown)}")
+    rates = {**{t: 0.0 for t in DEFAULT_RATES}, **config.anomaly_rates}
+
     rng = random.Random(config.seed)
     orders, refunds = make_orders(rng, config)
     lines = make_settlement_lines(orders, refunds)
+    lines, truth = inject_line_anomalies(rng, orders, lines, rates)
     batches = assign_batches(rng, lines)
-    bank_rows = make_bank_rows(rng, config, batches)
-    return Dataset(orders, lines, batches, bank_rows)
+    mismatch, orphans, bank_truth = inject_bank_anomalies(
+        rng, batches, rates, config.utr_missing_rate
+    )
+    bank_rows, batch_bank_row = make_bank_rows(rng, config, batches, mismatch, orphans)
+
+    # Fill in references that only exist after batching and bank generation.
+    settlement_of = {s.txn_id: s.settlement_id for s in lines}
+    for anomaly in truth:
+        anomaly.settlement_id = settlement_of.get(anomaly.txn_id, "")
+    for anomaly in bank_truth:
+        if anomaly.anomaly_type == "batch_mismatch":
+            anomaly.bank_ref = batch_bank_row[anomaly.settlement_id].ref_no
+    truth += bank_truth
+    for i, anomaly in enumerate(truth, start=1):
+        anomaly.anomaly_id = f"A-{i:06d}"
+
+    return Dataset(config.seed, orders, lines, batches, bank_rows, truth)
 
 
 def make_orders(rng: random.Random, config: Config) -> tuple[list[Order], list[Refund]]:
@@ -200,41 +223,6 @@ def assign_batches(rng: random.Random, lines: list[SettlementLine]) -> list[Batc
     return batches
 
 
-def make_bank_rows(rng: random.Random, config: Config, batches: list[Batch]) -> list[BankRow]:
-    gateway: list[_Entry] = []
-    for batch in batches:
-        if batch.net_paise == 0:
-            continue  # nothing moves in the bank
-        ref = "" if rng.random() < config.utr_missing_rate else batch.settlement_utr
-        if batch.net_paise > 0:
-            gateway.append(_Entry(batch.settled_on, GATEWAY_NARRATION, ref, 0, batch.net_paise))
-        else:
-            gateway.append(
-                _Entry(batch.settled_on, GATEWAY_DEBIT_NARRATION, ref, -batch.net_paise, 0)
-            )
-    credits = [e for e in gateway if e.credit > 0]
-    debits = list(_noise_debits(rng, config.start_date, credits))
-    # Within a day, credits are listed before debits (stable sort keeps generation order).
-    entries = sorted(gateway + debits, key=lambda e: (e.day, e.credit == 0))
-
-    rows: list[BankRow] = []
-    balance = config.opening_balance_paise
-    for entry in entries:
-        balance += entry.credit - entry.debit
-        rows.append(
-            BankRow(
-                txn_date=entry.day,
-                value_date=entry.day,
-                narration=entry.narration,
-                ref_no=entry.ref_no,
-                debit_paise=entry.debit,
-                credit_paise=entry.credit,
-                balance_paise=balance,
-            )
-        )
-    return rows
-
-
 @dataclass(slots=True)
 class _Entry:
     day: date
@@ -242,6 +230,55 @@ class _Entry:
     ref_no: str
     debit: int
     credit: int
+    settlement_id: str = ""
+
+
+def make_bank_rows(
+    rng: random.Random,
+    config: Config,
+    batches: list[Batch],
+    mismatch: dict[str, int] | None = None,
+    orphans: Iterable[OrphanCredit] = (),
+) -> tuple[list[BankRow], dict[str, BankRow]]:
+    """Bank statement rows, plus the bank row of each settlement batch (by settlement_id)."""
+    mismatch = mismatch or {}
+    gateway: list[_Entry] = []
+    for batch in batches:
+        amount = batch.net_paise + mismatch.get(batch.settlement_id, 0)
+        if amount == 0:
+            continue  # nothing moves in the bank
+        ref = "" if rng.random() < config.utr_missing_rate else batch.settlement_utr
+        if amount > 0:
+            entry = _Entry(batch.settled_on, GATEWAY_NARRATION, ref, 0, amount)
+        else:
+            entry = _Entry(batch.settled_on, GATEWAY_DEBIT_NARRATION, ref, -amount, 0)
+        entry.settlement_id = batch.settlement_id
+        gateway.append(entry)
+    gateway += [_Entry(o.day, GATEWAY_NARRATION, o.ref_no, 0, o.amount_paise) for o in orphans]
+
+    credits = [e for e in gateway if e.credit > 0]
+    debits = list(_noise_debits(rng, config.start_date, credits))
+    # Within a day, credits are listed before debits (stable sort keeps generation order).
+    entries = sorted(gateway + debits, key=lambda e: (e.day, e.credit == 0))
+
+    rows: list[BankRow] = []
+    batch_row: dict[str, BankRow] = {}
+    balance = config.opening_balance_paise
+    for entry in entries:
+        balance += entry.credit - entry.debit
+        row = BankRow(
+            txn_date=entry.day,
+            value_date=entry.day,
+            narration=entry.narration,
+            ref_no=entry.ref_no,
+            debit_paise=entry.debit,
+            credit_paise=entry.credit,
+            balance_paise=balance,
+        )
+        rows.append(row)
+        if entry.settlement_id:
+            batch_row[entry.settlement_id] = row
+    return rows, batch_row
 
 
 def _noise_debits(rng: random.Random, start: date, credits: list[_Entry]) -> Iterable[_Entry]:

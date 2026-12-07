@@ -19,6 +19,7 @@
 | ID | Date | Week | Component | Problem (one line) | Status | Time spent |
 |---|---|---|---|---|---|---|
 | [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191) | 2026-12-07 | 0 | infra | sqlx-cli 0.9.1 refused to install on rustc 1.91; forced a Rust/sqlx version decision | resolved | _to confirm_ |
+| [J-002](#j-002-refund-only-batches-at-the-end-of-the-window-had-no-bank-row) | 2026-12-07 | 1 | datagen | Net-negative (refund-only) batches had no bank row; would cause false exceptions | resolved | _to confirm_ |
 
 ## Session log
 
@@ -120,6 +121,56 @@ A toolchain is a dependency too: an out-of-date compiler shows up first as an in
 
 **AI assistance**
 Claude Code found the version mismatch and the hidden local-vs-CI clippy drift, and laid out the three options. The developer chose to move to current versions without a pin.
+
+### J-002: Refund-only batches at the end of the window had no bank row
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 1
+- **Component:** datagen
+- **Severity:** minor
+- **Time spent:** _to confirm with developer_
+
+**Context**
+Writing invariant tests for the clean (anomaly-free) generator: every settlement batch should have exactly one bank credit equal to its net.
+
+**Problem**
+The invariant test failed with a `KeyError` in `test_each_batch_has_one_bank_credit_equal_to_its_net` (`tools\datagen\tests\test_generate.py:92`). A debug script listing batches without a credit printed four, all at the end of the window, all negative:
+
+```
+missing credit: Batch(settlement_id='setl_20261113_01', ..., settled_on=datetime.date(2026, 11, 13), net_paise=-165900)
+missing credit: Batch(settlement_id='setl_20261114_01', ..., net_paise=-286800)
+missing credit: Batch(settlement_id='setl_20261115_01', ..., net_paise=-178600)
+missing credit: Batch(settlement_id='setl_20261116_01', ..., net_paise=-93600)
+batches 15 credit days 11
+```
+
+**Investigation**
+1. Orders stop at day D, but refunds can come up to 5 days later and settle the day after. So the last few batches contain only refunds, and their net is negative.
+2. The generator skipped any batch whose net wasn't positive ("the gateway carries it forward"). That was a deliberate simplification, but it broke "every batch has one bank row".
+3. Considered the impact on Week 2: an unmatched negative batch would be flagged as a missing payout, a **false exception** in the eval that no injected anomaly explains.
+
+**Root cause**
+A finite generation window produces refund-only, net-negative batches, and the generator gave them no bank movement.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Relax the test to positive batches only | One-line change | Leaves false exceptions for the Week 2 matcher |
+| Keep generating refunds only inside the order window | No negative batches | Unrealistic (refunds don't stop when sales do) and still fragile at the edge |
+| Net-negative batch → gateway **debit** ("refund recovery") with the batch UTR | Every batch has exactly one bank row equal to its net; mirrors gateways debiting the merchant | One more narration type to handle in matching |
+
+**Resolution**
+A net-negative batch now produces a bank debit, `NEFT DR-DEMOPG PAYMENTS REFUND RECOVERY`, carrying the batch's UTR (blank at the usual rate). The invariant became "one bank row per batch whose credit − debit equals the batch net", and a new test checks that the refund-only tail batches are exactly the recovery debits. Recorded as DOCUMENTATION §14 decision 10. Commit `537422d`.
+
+**Verification**
+`uv run pytest`: the failing test passed after the change. At the time of the fix the suite was 37 passed, 0 failed; with the anomaly tests added it is 51 passed.
+
+**Lesson / interview takeaway**
+Synthetic data has edge effects at the boundaries of its window. An invariant test ("every batch has a bank row") caught a gap that would otherwise have shown up a week later as unexplained false positives in the precision numbers.
+
+**AI assistance**
+Claude Code wrote the failing invariant test, found the negative tail batches with a debug script, and proposed the refund-recovery debit.
 
 ---
 

@@ -7,22 +7,23 @@ from pathlib import Path
 
 import pytest
 
+from datagen.anomalies import NO_ANOMALIES
 from datagen.cli import main
-from datagen.generate import (
+from datagen.generate import Config, Dataset, generate
+from datagen.rules import (
     GATEWAY_DEBIT_NARRATION,
     GATEWAY_NARRATION,
     SETTLEMENT_LAG_DAYS,
-    Config,
-    Dataset,
     expected_fee,
-    generate,
 )
 from datagen.writer import BANK_HEADER, ORDERS_HEADER, SETTLEMENTS_HEADER, write_dataset
 
 
 @pytest.fixture(scope="module")
 def clean() -> Dataset:
-    return generate(Config(n_orders=3_000, days=10, seed=7, refund_rate=0.05))
+    return generate(
+        Config(n_orders=3_000, days=10, seed=7, refund_rate=0.05, anomaly_rates=NO_ANOMALIES)
+    )
 
 
 def test_every_order_has_exactly_one_payment_line(clean: Dataset) -> None:
@@ -120,7 +121,7 @@ def test_bank_has_noise_debits(clean: Dataset) -> None:
 
 @pytest.mark.parametrize(("rate", "expect_blank"), [(0.0, False), (1.0, True)])
 def test_utr_missing_rate_extremes(rate: float, expect_blank: bool) -> None:
-    ds = generate(Config(n_orders=200, days=5, utr_missing_rate=rate))
+    ds = generate(Config(n_orders=200, days=5, utr_missing_rate=rate, anomaly_rates=NO_ANOMALIES))
     refs = [b.ref_no for b in ds.bank_rows if b.narration == GATEWAY_NARRATION]
     assert refs and all((ref == "") == expect_blank for ref in refs)
 
@@ -130,13 +131,17 @@ def _hashes(directory: Path) -> dict[str, str]:
 
 
 def test_same_seed_gives_identical_files(tmp_path: Path) -> None:
-    config = Config(n_orders=500, days=4, seed=99)
-    write_dataset(generate(config), tmp_path / "a")
-    write_dataset(generate(config), tmp_path / "b")
-    assert _hashes(tmp_path / "a") == _hashes(tmp_path / "b")
+    # Default anomaly rates and malformed rows included: all five files must be reproducible.
+    config = Config(n_orders=2_000, days=4, seed=99)
+    write_dataset(generate(config), tmp_path / "a", malformed_rate=0.01)
+    write_dataset(generate(config), tmp_path / "b", malformed_rate=0.01)
+    hashes = _hashes(tmp_path / "a")
+    assert len(hashes) == 5
+    assert hashes == _hashes(tmp_path / "b")
 
-    write_dataset(generate(Config(n_orders=500, days=4, seed=100)), tmp_path / "c")
-    assert _hashes(tmp_path / "a") != _hashes(tmp_path / "c")
+    other = Config(n_orders=2_000, days=4, seed=100)
+    write_dataset(generate(other), tmp_path / "c", malformed_rate=0.01)
+    assert hashes != _hashes(tmp_path / "c")
 
 
 def test_cli_writes_three_files_with_expected_headers(tmp_path: Path) -> None:
