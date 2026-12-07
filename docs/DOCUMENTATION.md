@@ -96,12 +96,89 @@ The API waits for Postgres to be healthy (compose `service_healthy`), applies th
 
 ## 6. Data model
 
-<!-- TODO:
-- Mermaid `erDiagram`.
-- A table per entity with its key columns.
-- Money is stored as BIGINT paise; say so explicitly.
-- List the constraints and indexes that enforce idempotency (file hash, natural keys) and the ones added for performance.
--->
+<!-- TODO (weeks 2–3): matches, exceptions, jobs tables; performance indexes. -->
+
+Migration: `services/recon-engine/migrations/20261207092929_ingestion.sql`.
+
+**Conventions**
+- **Money** is `BIGINT` paise everywhere. No floats, no `numeric`.
+- **Instants** are `timestamptz`, stored as UTC. **Business days** are `DATE` in IST, stored explicitly (`orders.business_date`, `settled_on`, `value_date`), so SQL never converts time zones just to group by day.
+- **Closed sets** (kind, method, status, txn_type) use `TEXT` + `CHECK`, not Postgres enums: adding a value later is a one-line constraint change instead of `ALTER TYPE`.
+- **Blank references** (UTR, `ref_no`) are stored as `NULL`, never `''`.
+
+```mermaid
+erDiagram
+    imports ||--o{ import_errors : "rejected rows"
+    imports ||--o{ orders : loaded
+    imports ||--o{ settlement_lines : loaded
+    imports ||--o{ bank_transactions : loaded
+    orders ||--o{ settlement_lines : "payment_id (logical, matched in week 2)"
+    imports {
+        bigint id PK
+        text kind
+        bytea file_sha256
+        text account_ref
+        int rows_total
+        int rows_inserted
+        int rows_duplicate
+        int rows_rejected
+    }
+    orders {
+        text order_id UK
+        timestamptz created_at
+        date business_date
+        bigint amount_paise
+        text payment_id
+        text status
+        bigint refunded_paise
+    }
+    settlement_lines {
+        text txn_id UK
+        text txn_type
+        text payment_id
+        text settlement_id
+        text settlement_utr
+        date settled_on
+        bigint gross_paise
+        bigint fee_paise
+        bigint gst_paise
+        bigint net_paise
+    }
+    bank_transactions {
+        text account_ref
+        bytea row_fingerprint
+        date value_date
+        text narration
+        text ref_no
+        bigint debit_paise
+        bigint credit_paise
+        bigint balance_paise
+    }
+```
+
+Orders and settlement lines are linked by `payment_id` logically, not by a foreign key. A settlement can arrive before its order export, or belong to no order at all, and that's exactly what reconciliation has to report, so the schema must allow it.
+
+**Idempotency constraints**
+
+| Level | Constraint | Catches |
+|---|---|---|
+| File | `imports_kind_file_sha256_key UNIQUE (kind, file_sha256)` | The same file uploaded again (also two simultaneous uploads of it) |
+| Row | `orders_order_id_key UNIQUE (order_id)` | Orders repeated across exports |
+| Row | `settlement_lines_txn_id_key UNIQUE (txn_id)` | Overlapping settlement reports |
+| Row | `bank_transactions_account_fingerprint_key UNIQUE (account_ref, row_fingerprint)` | Overlapping statements; fingerprint = SHA-256 of (account, value date, narration, ref, debit, credit, balance), decision 7 |
+
+**Correctness constraints** (the last line of defence behind the parsers; tested in `tests/schema.rs`)
+
+| Constraint | Rule |
+|---|---|
+| `settlement_lines_net_arithmetic` | `net = gross − fee − gst` |
+| `settlement_lines_sign_by_type` | payments positive, refunds negative |
+| `orders_refund_within_amount` | `0 ≤ refunded ≤ amount` |
+| `bank_transactions_one_side` | exactly one of debit and credit is > 0 |
+| `imports_account_ref_only_for_bank` | bank imports have an account; others don't |
+| `imports_counts_add_up` | inserted + duplicate + rejected = total |
+
+**Indexes:** only the unique keys above, plus `import_errors (import_id, line_no)` for listing errors. Matching indexes are added in weeks 2–3, based on query plans and measurements.
 
 ## 7. Components
 
