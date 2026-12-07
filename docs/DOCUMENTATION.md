@@ -593,10 +593,33 @@ curl "http://localhost:8080/imports/1?limit=500"   # counts + rejected rows
 
 ## 12. Evaluation methodology
 
-<!-- TODO:
-- Metric definitions (match the Metrics table in BUILD_PLAN.md), once the eval script exists (week 2).
-- How the invoice test set was built (synthetic + masked real) (week 4).
--->
+<!-- TODO (week 4): how the invoice test set was built (synthetic + masked real). -->
+
+**Reconciliation accuracy** (`tools/eval`, run as `uv run recon-eval`). It scores a run's exceptions against the generator's `ground_truth.csv`, reading the exceptions through the API (decision 15).
+
+```sh
+uv run recon-eval --truth data/eval-small/ground_truth.csv --api http://localhost:8080 --run-id 1 [--json scores.json]
+uv run recon-eval --truth data/eval-small/ground_truth.csv --exceptions exceptions.json
+```
+
+An exception and an injected anomaly are the **same finding** when they have the same type and the same *identity*, the reference that names the affected entity:
+
+| Type | Identity |
+|---|---|
+| missing_settlement, partial_payment, excess_fee, delayed_settlement | `payment_id` |
+| duplicate_refund | `txn_id` of the duplicate refund line |
+| batch_mismatch | `settlement_id` |
+| orphan_bank_credit | (bank date, amount, bank reference): an orphan has no id of its own |
+
+Per anomaly type:
+- **TP:** an exception that matches an injected anomaly (a second exception for the same anomaly is an FP, not a second TP);
+- **FP:** an exception of that type with no matching anomaly;
+- **FN:** an injected anomaly with no matching exception;
+- **precision** = TP / (TP + FP); **recall** = TP / (TP + FN). Either is **n/a** when its denominator is 0, never 100%;
+- **₹ exact:** the share of TPs whose `delta_paise` equals the ground truth exactly. This checks the money as well as the detection. For orphan credits the amount is part of the identity, so it is always exact.
+- An exception on the right entity with the wrong kind counts as an FP for the kind raised *and* an FN for the kind injected.
+
+Kinds the generator never injects (`missing_payout`, `unknown_settlement_line`) are listed separately as a count. On generated data, any such exception is a matcher mistake.
 
 ### 12.1 Synthetic data generator (`tools/datagen`)
 

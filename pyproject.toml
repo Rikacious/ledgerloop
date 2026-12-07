@@ -8,8 +8,8 @@
 #   uv run pytest
 
 [tool.uv.workspace]
-# tools/eval and services/invoice-extractor are added in the weeks that build them.
-members = ["tools/datagen"]
+# services/invoice-extractor is added in the week that builds it.
+members = ["tools/datagen", "tools/eval"]
 
 [dependency-groups]
 dev = [
@@ -27,7 +27,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
 # Workspace packages are first-party, so their imports get their own block.
-known-first-party = ["datagen"]
+known-first-party = ["datagen", "recon_eval"]
 
 [tool.pytest.ini_options]
 testpaths = ["tools", "services"]
