@@ -37,7 +37,7 @@ The plan is in `docs/BUILD_PLAN.md`. Follow its week order and meet each week's 
 
 ## Documentation protocol (mandatory)
 
-Two reports are kept up to date throughout the build. They are deliverables, not afterthoughts.
+Three reports are kept up to date throughout the build. They are deliverables, not afterthoughts.
 
 ### Report 1: `docs/ENGINEERING_JOURNAL.md` (problems and how they were solved)
 
@@ -61,12 +61,20 @@ At the end of each session, add a row to the Session log. At the end of each bui
 - Remove a section's TODO comment once the section is filled.
 - The Results section holds measured numbers only.
 
+### Report 3: `docs/daily-reports/` (what was built, why, and likely interview questions)
+
+- At the end of every work session, write a new numbered entry, following step 5 of `.claude/commands/session-end.md`.
+- Do this whenever the session ends, even if the developer says "let's stop here" or "wrap up" instead of typing `/session-end`.
+- These are interview-prep notes for the developer:
+  - explain the reasoning behind each choice and the alternatives rejected, not just what changed;
+  - measured numbers only.
+
 ## Custom commands
 
 Defined in `.claude/commands/`:
 - `/journal <problem>`: write an Engineering Journal entry.
 - `/docs-sync`: bring DOCUMENTATION.md up to date with the code.
-- `/session-end`: session log, missed journal entries, docs sync, next task.
+- `/session-end`: session log, missed journal entries, docs sync, daily report, next task.
 
 ## Repo layout
 
