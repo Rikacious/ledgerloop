@@ -1,0 +1,9 @@
+# Normalise line endings to LF so `cargo fmt --check` and `ruff format --check`
+# give the same result on Windows and on Linux CI.
+* text=auto eol=lf
+
+# Binary files used later (test invoices, images)
+*.pdf binary
+*.png binary
+*.jpg binary
+*.gif binary

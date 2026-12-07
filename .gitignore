@@ -1,0 +1,22 @@
+# Rust
+target/
+
+# Secrets — never commit
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Node (week 5 dashboard)
+node_modules/
+
+# Local tool settings
+*.local.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
