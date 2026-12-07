@@ -75,14 +75,24 @@ Week 2:
 - Data flow: file upload → import → match → exceptions → report; invoice → extract → validate → review → payable.
 -->
 
-As built (Week 0):
+As built (week 2):
 
 ```mermaid
 flowchart LR
+    G["tools/datagen<br/>(synthetic CSVs + ground truth)"] -->|"curl POST /imports"| API
     C[Client] -->|HTTP :8080| API["recon-engine<br/>(Rust, axum)"]
-    API -->|sqlx pool, max 10| DB[(PostgreSQL 16)]
+    API -->|"import: parse, validate, UNNEST insert"| DB[(PostgreSQL 16)]
+    API -->|"POST /recon-runs: load snapshot → reconcile() → write matches + exceptions"| DB
     API -.->|startup: sqlx::migrate!| DB
+    E["tools/eval<br/>(recon-eval)"] -->|"GET /recon-runs/{id}/exceptions"| API
+    G -.->|ground_truth.csv| E
 ```
+
+- **recon-engine** (Rust) has two flows.
+  - **Import** (§7.1) parses and validates the three file types, and stores them idempotently.
+  - **A reconciliation run** reads one consistent snapshot of the stored rows, runs the pure matcher (§7.2) on a blocking thread, and writes that run's matches and exceptions.
+- **tools/datagen** produces realistic synthetic files plus the answer key.
+- **tools/eval** scores a run against that key (§12). CI runs this whole loop on every push.
 
 The API waits for Postgres to be healthy (compose `service_healthy`), applies the embedded migrations, then serves requests. Nothing is listening until the migrations have finished.
 
@@ -99,6 +109,7 @@ The API waits for Postgres to be healthy (compose `service_healthy`), applies th
 | Extractor service | | |
 | LLM provider | | |
 | Dashboard | | |
+| Property testing | proptest (Rust) | Generates random inputs and shrinks failures to a minimal case; used for the money round trip and the matcher's invariants. |
 | Python tooling | uv workspace (one `uv.lock`), ruff, pytest | One fast tool for environments, locking and running; one lockfile for all Python packages. |
 | CI | GitHub Actions | Built into the GitHub repo; runs Postgres as a service container for integration tests. |
 

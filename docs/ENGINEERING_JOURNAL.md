@@ -23,8 +23,9 @@
 | [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | < 15 min |
 | [J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time) | 2026-12-07 | 1 | ingestion | Benchmark: server `elapsed_ms` 1–2% longer than curl's end-to-end time; clock mismatch suspected | open (cause unconfirmed) | < 15 min |
 | [J-005](#j-005-powershell-broke-git-commit-messages-twice) | 2026-12-07 | 0–1 | infra | PowerShell 5.1 split a quoted commit message and wrote a BOM into a commit subject | resolved | < 15 min |
-| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (deferred to week 3) | _to confirm_ |
-| [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | _to confirm_ |
+| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (deferred to week 3) | > 1 h |
+| [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | > 1 h |
+| [J-008](#j-008-recon-eval-crashed-printing--on-windows) | 2026-12-07 | 2 | eval | `recon-eval` crashed printing "₹" on a Windows console (cp1252) | resolved | ~15–30 min |
 
 ## Session log
 
@@ -32,6 +33,7 @@
 |---|---|---|---|
 | 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run. Added `docs/daily-reports/` (entry 001) and made `/session-end` write a daily report. | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
 | 2026-12-07 (2) | Week 1 complete: datagen (formats, 7 anomaly types, ground truth, malformed rows), ingestion schema, float-free Rust parsers, idempotent `POST/GET /imports`, 100k benchmark (orders 21,490 rows/s, settlements 19,050 rows/s; 0 rows on re-import; 203/203 malformed rows reported). Pushed; CI green. Journal J-002 to J-005. | sqlx 0.9 `SqlSafeStr` (J-003); unexplained server-vs-curl clock gap (J-004) | Week 2: agree the matching approach (stages 1–3, exceptions) before implementing |
+| 2026-12-07 (3) | Week 2 complete: matching schema, pure matcher (stages 1–3, 9 exception kinds), runs API, `recon-eval`, CI eval job (DoD). Measured: 100% precision/recall on synthetic data (small, half-UTR, 100k); 100k run 6.31 s, ~95% of it writing matches. Pushed; CI green. Journal J-006 to J-008. | FK write cost (J-006, deferred); `now()` timestamp bug (J-007) | Week 3: many-to-one matching (stage 4), job runner, 1M benchmark; decide the FK question |
 
 ---
 
@@ -321,7 +323,7 @@ On Windows, don't pass free text to a native command as an argument. Write it to
 - **Build-plan week:** 2
 - **Component:** matcher (run storage)
 - **Severity:** major (performance)
-- **Time spent:** _to confirm with developer_
+- **Time spent:** > 1 h
 
 **Context**
 First 100k reconciliation run (`POST /recon-runs` on bench-100k, release API in compose). The plan expected the matcher to dominate.
@@ -384,7 +386,7 @@ Claude Code added the phase timings, ran the EXPLAIN ANALYZE and both comparison
 - **Build-plan week:** 2
 - **Component:** API
 - **Severity:** minor
-- **Time spent:** _to confirm with developer_
+- **Time spent:** > 1 h
 
 **Problem**
 In a 100k run summary, `started_at` and `finished_at` were 135 ms apart, but `elapsed_ms` was 6,711 and curl measured 6.45 s:
@@ -403,6 +405,38 @@ Run 6 after the fix: `started_at` 13:26:00.528, `finished_at` 13:26:06.868 (6.34
 
 **Lesson / interview takeaway**
 `now()` = `transaction_timestamp()` is stable within a transaction (useful for consistency, wrong for measuring durations). Use `clock_timestamp()` for "when did this actually happen".
+
+### J-008: recon-eval crashed printing "₹" on Windows
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 2
+- **Component:** eval
+- **Severity:** minor
+- **Time spent:** ~15–30 min
+
+**Context**
+First local run of `scripts/eval_smoke.sh` (generate, import, reconcile, score).
+
+**Problem**
+Everything up to scoring worked; printing the table crashed:
+```
+UnicodeEncodeError: 'charmap' codec can't encode character '\u20b9' in position 73: character maps to <undefined>
+```
+
+**Investigation**
+The pytest tests for the table passed. `capsys` captures output as text without encoding it, so it never touches the console's code page.
+
+**Root cause**
+On Windows, Python's stdout uses the console code page (cp1252), which has no "₹".
+
+**Resolution**
+`cli.py` calls `sys.stdout.reconfigure(encoding="utf-8")` before printing, with a comment explaining why. Commit `61e6f66`.
+
+**Verification**
+Re-scoring the same run printed the full table; CI (Linux) prints the identical table.
+
+**Lesson / interview takeaway**
+A test that captures output doesn't test the terminal: any non-ASCII output needs an explicit encoding.
 
 ---
 
@@ -456,7 +490,30 @@ WEEK REVIEW TEMPLATE
 - **Not done / carried over:**
   - the cause of the server-vs-curl clock gap is unconfirmed ([J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time));
   - there are only ~36 settlement batches at 100k/30 days, so `batch_mismatch` (3) and `orphan_bank_credit` (4) have very few samples for Week 2 scoring.
-- **What I'd do differently:** _developer to fill in_
+- **What I'd do differently:** nothing significant.
+
+### Week 2 review (2026-12-07)
+- **Planned:** stage 1 (orders ↔ settlements), stage 2 (batches ↔ bank, UTR then amount + date window), stage 3 (fee check, written rounding rule), exceptions with kind, severity and ₹ delta, and an eval script printing precision/recall per anomaly type.
+- **Done:** everything planned, in 5 steps (commits `f4c9526` … `b3216f7`):
+  - matching schema: runs, per-run match tables, exceptions with stable keys;
+  - a pure Rust matcher, with unit tests, proptests and a fixture test reproducing `ground_truth.csv`;
+  - the runs API with keyset-paged exceptions;
+  - `tools/eval` (`recon-eval`);
+  - the CI `eval` job.
+
+  DoD met: CI [run 47840387246](https://github.com/Rikacious/ledgerloop/actions/runs/47840387246) is green, and the eval job prints the precision/recall table for 5,000 synthetic orders (96 / 96 found, 0 false positives).
+- **Slipped (and why):** nothing from the plan. The write-cost fix ([J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower)) was deliberately deferred to week 3 (decision 17).
+- **Metrics snapshot** (M1, 2026-12-07):
+  - accuracy: 96 / 96 (small), 96 / 96 with half the UTRs missing, 1,715 / 1,715 on 100k in 6 runs; 0 false positives; ₹ exact everywhere;
+  - 100k run: 6.31 s median (load ~0.23 s, match ~0.1 s, write ~6.2 s);
+  - match insert of 99,515 rows: 8.0–8.1 s with FKs vs 0.26–0.27 s without;
+  - tests: 61 Rust, 60 Python.
+- **Biggest problem this week:** [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower). The matcher was fast; writing its results was not, because of per-row FK checks.
+- **Not done / carried over:**
+  - the FK write cost (decide in week 3, with the 1M benchmark);
+  - harder accuracy cases: several batches per day, many-to-one (week 3);
+  - the `order_ref` fallback is covered only by unit tests (generated data always has matching `payment_id`s).
+- **What I'd do differently:** time each phase of a run from the first version, so the write cost shows up immediately.
 
 ---
 
