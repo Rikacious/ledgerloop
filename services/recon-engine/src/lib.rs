@@ -4,6 +4,8 @@
 //! build the exact same app and call it in-process, without binding a port.
 
 pub mod config;
+pub mod ingest;
+pub mod money;
 mod routes;
 
 use axum::{Router, routing::get};

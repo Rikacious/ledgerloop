@@ -1,0 +1,17 @@
+anomaly_id,anomaly_type,order_id,payment_id,txn_id,settlement_id,bank_ref,bank_date,delta_paise,detail
+A-000001,missing_settlement,ORD-0000231,pay_82c2c4ba0000e7,pay_82c2c4ba0000e7,,,,119600,paid order never settled by the gateway
+A-000002,missing_settlement,ORD-0000408,pay_c620f253000198,pay_c620f253000198,,,,631600,paid order never settled by the gateway
+A-000003,missing_settlement,ORD-0000100,pay_4a7d1dbc000064,pay_4a7d1dbc000064,,,,337000,paid order never settled by the gateway
+A-000004,excess_fee,ORD-0000547,pay_0e027248000223,pay_0e027248000223,setl_20261130_01,,,900,"charged 333 bps, contracted 190 bps"
+A-000005,delayed_settlement,ORD-0000474,pay_be0aca720001da,pay_be0aca720001da,setl_20261129_01,,,0,"settled T+5, contracted T+1"
+A-000006,delayed_settlement,ORD-0000559,pay_cfd6a7fc00022f,pay_cfd6a7fc00022f,setl_20261203_01,,,0,"settled T+5, contracted T+1"
+A-000007,delayed_settlement,ORD-0000081,pay_d6948ded000051,pay_d6948ded000051,setl_20261112_01,,,0,"settled T+7, contracted T+1"
+A-000008,partial_payment,ORD-0000523,pay_67300d2200020b,pay_67300d2200020b,setl_20261128_01,,,11700,settled 616.00 of order 733.00
+A-000009,partial_payment,ORD-0000582,pay_055b61a7000246,pay_055b61a7000246,setl_20261130_01,,,21400,settled 296.00 of order 510.00
+A-000010,partial_payment,ORD-0000173,pay_a3151d0c0000ad,pay_a3151d0c0000ad,setl_20261109_01,,,1500,settled 34.00 of order 49.00
+A-000011,batch_mismatch,,,,setl_20261126_01,DPGN261126858690,2026-11-26,10576,bank under-credited: 25370.52 for batch net 25476.28
+A-000012,batch_mismatch,,,,setl_20261203_01,DPGN261203647841,2026-12-03,171,bank under-credited: 561.29 for batch net 563.00
+A-000013,batch_mismatch,,,,setl_20261121_01,DPGN261121998265,2026-11-21,24487,bank under-credited: 28125.58 for batch net 28370.45
+A-000014,orphan_bank_credit,,,,,DPGN261105574377,2026-11-05,1890100,gateway-style credit with no settlement batch behind it
+A-000015,orphan_bank_credit,,,,,DPGN261201820939,2026-12-01,2210100,gateway-style credit with no settlement batch behind it
+A-000016,orphan_bank_credit,,,,,DPGN261201878036,2026-12-01,1866300,gateway-style credit with no settlement batch behind it

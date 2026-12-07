@@ -184,7 +184,58 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 
 ### 7.1 Ingestion
 
-<!-- TODO: Supported formats (with a sample row each), validation rules, normalisation (dates, amounts, UTR), idempotency (file SHA-256 + natural keys), how rejected rows are reported. -->
+<!-- TODO (step 5): the import endpoint flow, idempotency in practice, and how rejected rows are stored and reported. -->
+
+Code: `services/recon-engine/src/ingest/` (`orders.rs`, `settlements.rs`, `bank.rs`, the shared driver in `mod.rs`) and `src/money.rs`. All files are synthetic, in realistic Indian layouts (decision 6).
+
+**Formats**
+
+`orders.csv` (store export, one row per order, one payment per order):
+```
+order_id,created_at,customer_ref,amount,payment_method,payment_id,status,refunded_amount
+ORD-0000123,2026-11-02T14:05:11+05:30,CUST-000042,1499.00,card,pay_8f3a1c2e000123,paid,0.00
+```
+
+`settlements.csv` (gateway "DemoPG" report, one row per transaction; the batch columns repeat on each row; refunds are negative):
+```
+settlement_id,settlement_utr,settled_on,txn_type,txn_id,payment_id,order_ref,txn_at,method,gross,fee,gst_on_fee,net
+setl_20261104_01,DPGN261104000017,2026-11-04,payment,pay_8f3a1c2e000123,pay_8f3a1c2e000123,ORD-0000123,2026-11-02T14:05:11+05:30,card,1499.00,29.98,5.40,1463.62
+```
+
+`bank.csv` (Indian statement: DD/MM/YYYY, Indian digit grouping, separate debit and credit, running balance; `ref_no` may be blank):
+```
+txn_date,value_date,narration,ref_no,debit,credit,balance
+03/11/2026,03/11/2026,NEFT CR-DEMOPG PAYMENTS PVT LTD,DPGN261103000009,,"1,46,362.40","10,53,884.10"
+```
+
+**File-level checks** (any failure rejects the whole file):
+- the header must match the kind's columns exactly, in order. Matching is case-insensitive, and a UTF-8 byte order mark (common in Excel exports) is ignored.
+- an empty file is rejected.
+
+**Row-level validation** (a failing row is reported and skipped; the rest of the file is still imported):
+
+| Rule | Applies to |
+|---|---|
+| Exact column count | all |
+| Amounts: optional sign, Western or Indian grouping (commas checked strictly: `1,2,3` is rejected), at most 2 decimals, no exponent, no overflow | all money columns |
+| Timestamps must be ISO-8601 **with an offset**. Without one the row is rejected: guessing the zone would shift business days. | `created_at`, `txn_at` |
+| Real calendar dates (`31/02/2026` rejected) | all dates |
+| Closed sets: method ∈ {upi, card, netbanking, wallet}; status; txn_type ∈ {payment, refund} | orders, settlements |
+| `amount > 0`; status agrees with `refunded_amount` (paid → 0, refunded → amount, partially → in between) | orders |
+| Payments positive, refunds negative; fee and GST ≥ 0; `net = gross − fee − gst` | settlements |
+| Exactly one of debit and credit filled | bank |
+
+The settlement check is only for **internal consistency**. Whether the fee itself is *correct* is the matcher's fee check (week 2), not a parse error.
+
+**Normalisation**
+- **Rupee strings → `i64` paise:** integer arithmetic only, no float at any point. A proptest checks the round trip in both groupings.
+- **Timestamps → UTC**, plus an explicit IST `business_date`. Example: `00:30 +05:30` on 2 Nov is 1 Nov in UTC, but business day 2 Nov.
+- **Blank UTR or `ref_no` → `NULL`.**
+- **Bank rows** get a natural-key fingerprint: SHA-256 over length-prefixed (account, value date, narration, ref, debit, credit, balance). Length prefixes stop field boundaries from colliding (`"ab"+"c"` ≠ `"a"+"bc"`).
+
+**Rejected-row report:** each `RowError` holds the 1-based line number (line 1 is the header), the raw line text and a reason that names the column, e.g. `amount: amount "433.005" has more than 2 decimal places`.
+
+**Cross-check with the generator** (`tests/parse_fixtures.rs`): on a committed fixture set (`tests/fixtures/small`, 600 orders, 3% malformed), the parsers reject exactly the lines listed in `malformed.csv` (18 orders, 18 settlements, 2 bank) and accept every other row.
 
 ### 7.2 Matching engine
 
