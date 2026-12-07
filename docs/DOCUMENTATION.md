@@ -349,8 +349,22 @@ curl -F kind=bank -F account_ref=ACC-0001 -F file=@data/bench-100k/bank.csv http
 
 Response (`201 Created`; uploading the same bytes again returns `200 OK` with `"duplicate_file": true` and `"rows_inserted": 0`):
 
-<!-- TODO (step 6): paste a real response captured from the running API. -->
-Fields: `id, kind, file_name, account_ref, duplicate_file, rows_total, rows_inserted, rows_duplicate, rows_rejected, elapsed_ms, created_at, errors[{line_no, raw_line, reason}], errors_truncated`.
+Real response from the 100k benchmark (run 3, 2026-12-07); the `errors` list is cut to one entry here, while the real response had 100:
+
+```json
+{
+  "id": 1, "kind": "orders", "file_name": "orders.csv", "account_ref": null,
+  "duplicate_file": false,
+  "rows_total": 100100, "rows_inserted": 100000, "rows_duplicate": 0, "rows_rejected": 100,
+  "elapsed_ms": 4708, "created_at": "2026-12-07T10:04:19.199977Z",
+  "errors": [
+    { "line_no": 2117,
+      "raw_line": "ORD-0002115,2026-11-01T14:57:10+05:30,CUST-000210,433.005,upi,pay_e46ef938000843,paid,0.00",
+      "reason": "amount: amount \"433.005\" has more than 2 decimal places" }
+  ],
+  "errors_truncated": false
+}
+```
 
 | Status | When |
 |---|---|
@@ -415,6 +429,15 @@ uv run ruff check . && uv run ruff format --check . && uv run pytest
 
 ```sh
 uv run datagen --orders 100000 --days 30 --seed 42 --out data/bench-100k
+```
+
+**Import it** (the API must be running):
+
+```sh
+curl -F kind=orders      -F file=@data/bench-100k/orders.csv      http://localhost:8080/imports
+curl -F kind=settlements -F file=@data/bench-100k/settlements.csv http://localhost:8080/imports
+curl -F kind=bank -F account_ref=ACC-0001 -F file=@data/bench-100k/bank.csv http://localhost:8080/imports
+curl "http://localhost:8080/imports/1?limit=500"   # counts + rejected rows
 ```
 
 **Add a migration:** `cd services/recon-engine && sqlx migrate add <name>`. The new file is picked up on the next build (`build.rs`) and applied at the next startup.
@@ -495,7 +518,20 @@ Batch-level rates are higher because there is only one batch per day: 30 days gi
 
 | Metric | Value | Dataset | Command | Machine | Date |
 |---|---|---|---|---|---|
-| | | | | | |
+| Import throughput, orders (end to end) | **21,490 rows/s**: median 4.66 s for 100,100 rows (3 runs: 4.79, 4.66, 4.65 s) | Simulated: datagen seed 42, 100k orders / 30 days, 0.1% malformed | `curl -F kind=orders -F file=@data/bench-100k/orders.csv http://localhost:8080/imports` (`%{time_total}`), empty tables each run | M1 | 2026-12-07 |
+| Import throughput, settlements (end to end) | **19,050 rows/s**: median 5.39 s for 102,633 rows (3 runs: 5.44, 5.29, 5.39 s) | same | same, `kind=settlements` | M1 | 2026-12-07 |
+| Import, bank statement | 48 rows in 0.011–0.030 s (too few rows for a meaningful rows/s) | same | same, `kind=bank -F account_ref=ACC-0001` | M1 | 2026-12-07 |
+| Re-import of the same file | **0 new rows** for all 3 files; `200`, `duplicate_file: true`; 0.004–0.067 s | same | same request repeated | M1 | 2026-12-07 |
+| Malformed rows reported | **203 / 203**: reported line numbers identical to `malformed.csv` (100 orders, 103 settlements) | same | `GET /imports/{id}?limit=10000` compared with `malformed.csv` | M1 | 2026-12-07 |
+| Data generation, 100k orders | 1.9 s (5 files, 1,715 anomalies) | same | `uv run datagen --orders 100000 --days 30 --seed 42 --out data/bench-100k` | M1 | 2026-12-07 |
+
+**Machine M1:**
+- AMD Ryzen 7 7840HS (8 cores / 16 threads), 15.3 GB RAM, Samsung NVMe SSD, Windows 11 (10.0.26300).
+- The API (release build) and PostgreSQL 16 run in Docker Desktop's WSL2 VM (16 CPUs, 7.4 GiB).
+
+**Measurement note:** the server's `elapsed_ms` (measured inside the container) was 1–2% *larger* than curl's end-to-end time on the Windows host, for example 4,866 ms against 4.794 s. That's impossible if both clocks run at the same rate, so the VM's clock and the host's clock seem to disagree slightly; the exact cause hasn't been checked. The curl times are used as the primary numbers.
+
+**Baseline insert method:** batched `UNNEST` inserts (decision 9). Week 3 will profile this path (parse vs insert split) and compare it with `COPY`.
 
 ## 14. Design decisions
 
