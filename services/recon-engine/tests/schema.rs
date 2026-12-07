@@ -77,6 +77,112 @@ async fn bank_row_must_have_exactly_one_side(pool: PgPool) {
     assert_eq!(violated(err), "bank_transactions_one_side");
 }
 
+async fn new_run(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("INSERT INTO recon_runs (as_of) VALUES ('2026-12-01') RETURNING id")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Inserts one order and one payment line; returns their surrogate ids.
+async fn order_and_line(pool: &PgPool, n: u32) -> (i64, i64) {
+    let orders = new_import(pool, "orders", None).await;
+    let settlements = new_import(pool, "settlements", None).await;
+    let order: i64 = sqlx::query_scalar(
+        "INSERT INTO orders (order_id, created_at, business_date, customer_ref, amount_paise,
+             payment_method, payment_id, status, refunded_paise, import_id)
+         VALUES ('ORD-' || $1, now(), current_date, 'C', 1000, 'upi', 'pay_' || $1, 'paid', 0, $2)
+         RETURNING id",
+    )
+    .bind(n.to_string())
+    .bind(orders)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let line: i64 = sqlx::query_scalar(
+        "INSERT INTO settlement_lines (txn_id, txn_type, payment_id, order_ref, settlement_id,
+             settled_on, txn_at, method, gross_paise, fee_paise, gst_paise, net_paise, import_id)
+         VALUES ('pay_' || $1, 'payment', 'pay_' || $1, 'ORD-' || $1, 'setl_1', current_date,
+             now(), 'upi', 1000, 0, 0, 1000, $2)
+         RETURNING id",
+    )
+    .bind(n.to_string())
+    .bind(settlements)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (order, line)
+}
+
+#[sqlx::test]
+async fn a_settlement_line_matches_at_most_one_order_per_run(pool: PgPool) {
+    let run = new_run(&pool).await;
+    let (order_1, line) = order_and_line(&pool, 1).await;
+    let (order_2, _) = order_and_line(&pool, 2).await;
+    let insert = |order: i64| {
+        sqlx::query(
+            "INSERT INTO order_settlement_matches (run_id, order_id, settlement_line_id, method)
+             VALUES ($1, $2, $3, 'payment_id')",
+        )
+        .bind(run)
+        .bind(order)
+        .bind(line)
+    };
+    insert(order_1).execute(&pool).await.unwrap();
+    let err = insert(order_2).execute(&pool).await.unwrap_err();
+    assert_eq!(violated(err), "order_settlement_matches_run_line_key");
+
+    // A different run may match the same pair again (snapshot per run).
+    let run_2 = new_run(&pool).await;
+    sqlx::query(
+        "INSERT INTO order_settlement_matches (run_id, order_id, settlement_line_id, method)
+         VALUES ($1, $2, $3, 'payment_id')",
+    )
+    .bind(run_2)
+    .bind(order_1)
+    .bind(line)
+    .execute(&pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test]
+async fn exception_delta_cannot_be_negative_and_keys_are_unique_per_run(pool: PgPool) {
+    let run = new_run(&pool).await;
+    let insert = |delta: i64| {
+        sqlx::query(
+            "INSERT INTO exceptions (run_id, kind, severity, delta_paise, exception_key, detail)
+             VALUES ($1, 'excess_fee', 'low', $2, 'excess_fee:pay_1', 'test')",
+        )
+        .bind(run)
+        .bind(delta)
+    };
+    let err = insert(-1).execute(&pool).await.unwrap_err();
+    assert_eq!(violated(err), "exceptions_delta_paise_check");
+    insert(1).execute(&pool).await.unwrap();
+    let err = insert(1).execute(&pool).await.unwrap_err();
+    assert_eq!(violated(err), "exceptions_run_key");
+}
+
+#[sqlx::test]
+async fn a_run_is_finished_exactly_when_it_is_not_running(pool: PgPool) {
+    let err = sqlx::query(
+        "INSERT INTO recon_runs (as_of, status, finished_at) VALUES (current_date, 'running', now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(violated(err), "recon_runs_finished_when_done");
+
+    let err = sqlx::query(
+        "INSERT INTO recon_runs (as_of, status, finished_at) VALUES (current_date, 'failed', now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(violated(err), "recon_runs_error_only_when_failed");
+}
+
 #[sqlx::test]
 async fn refunds_cannot_exceed_the_order(pool: PgPool) {
     let import_id = new_import(&pool, "orders", None).await;

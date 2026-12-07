@@ -100,9 +100,9 @@ The API waits for Postgres to be healthy (compose `service_healthy`), applies th
 
 ## 6. Data model
 
-<!-- TODO (weeks 2–3): matches, exceptions, jobs tables; performance indexes. -->
+<!-- TODO (week 3): jobs table; performance indexes. -->
 
-Migration: `services/recon-engine/migrations/20261207092929_ingestion.sql`.
+Migrations: `services/recon-engine/migrations/20261207092929_ingestion.sql` (imported data) and `20261207130140_matching.sql` (runs, matches, exceptions).
 
 **Conventions**
 - **Money** is `BIGINT` paise everywhere. No floats, no `numeric`.
@@ -116,7 +116,13 @@ erDiagram
     imports ||--o{ orders : loaded
     imports ||--o{ settlement_lines : loaded
     imports ||--o{ bank_transactions : loaded
-    orders ||--o{ settlement_lines : "payment_id (logical, matched in week 2)"
+    orders ||--o{ settlement_lines : "payment_id (logical)"
+    recon_runs ||--o{ order_settlement_matches : produces
+    recon_runs ||--o{ batch_bank_matches : produces
+    recon_runs ||--o{ exceptions : raises
+    orders ||--o{ order_settlement_matches : ""
+    settlement_lines ||--o{ order_settlement_matches : ""
+    bank_transactions ||--o{ batch_bank_matches : ""
     imports {
         bigint id PK
         text kind
@@ -158,6 +164,36 @@ erDiagram
         bigint credit_paise
         bigint balance_paise
     }
+    recon_runs {
+        bigint id PK
+        text status
+        date as_of
+        bigint elapsed_ms
+        int exceptions_total
+    }
+    order_settlement_matches {
+        bigint run_id FK
+        bigint order_id FK
+        bigint settlement_line_id FK
+        text method
+    }
+    batch_bank_matches {
+        bigint run_id FK
+        text settlement_id
+        bigint bank_transaction_id FK
+        text method
+        bigint batch_net_paise
+        bigint bank_amount_paise
+    }
+    exceptions {
+        bigint id PK
+        bigint run_id FK
+        text kind
+        text severity
+        bigint delta_paise
+        text exception_key
+        text detail
+    }
 ```
 
 Orders and settlement lines are linked by `payment_id` logically, not by a foreign key. A settlement can arrive before its order export, or belong to no order at all, and that's exactly what reconciliation has to report, so the schema must allow it.
@@ -181,8 +217,15 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 | `bank_transactions_one_side` | exactly one of debit and credit is > 0 |
 | `imports_account_ref_only_for_bank` | bank imports have an account; others don't |
 | `imports_counts_add_up` | inserted + duplicate + rejected = total |
+| `order_settlement_matches_run_order_key`, `…_run_line_key` | within a run, each order and each settlement line is matched at most once |
+| `batch_bank_matches_run_settlement_key`, `…_run_bank_row_key` | within a run, each batch and each bank row is matched at most once |
+| `exceptions_run_key` | `exception_key` is unique within a run |
+| `exceptions_delta_paise_check` | `delta_paise ≥ 0` (the direction is in `detail`) |
+| `recon_runs_finished_when_done`, `recon_runs_error_only_when_failed` | `finished_at` is set exactly when the run is no longer running; only failed runs carry an error |
 
-**Indexes:** only the unique keys above, plus `import_errors (import_id, line_no)` for listing errors. Matching indexes are added in weeks 2–3, based on query plans and measurements.
+**Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so week 3 can carry a status or note from one run to the next. Deleting a run cascades to its results.
+
+**Indexes:** the unique keys above, plus `import_errors (import_id, line_no)` for listing errors and `exceptions (run_id, id)` for paging a run's exceptions. The week 2 matcher reads whole tables into memory (decision 12), so it needs no lookup indexes; any others are added in week 3, based on query plans and measurements.
 
 ## 7. Components
 
