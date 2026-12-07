@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::importer::ImportError;
+use crate::recon::store::RunError;
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -51,6 +52,15 @@ impl From<ImportError> for ApiError {
         match e {
             ImportError::File(_) | ImportError::Invalid(_) => Self::Unprocessable(e.to_string()),
             ImportError::Db(_) | ImportError::Task(_) => Self::Internal(e.to_string()),
+        }
+    }
+}
+
+impl From<RunError> for ApiError {
+    fn from(e: RunError) -> Self {
+        match e {
+            RunError::Invalid(_) => Self::Unprocessable(e.to_string()),
+            RunError::Db(_) | RunError::Task(_) => Self::Internal(e.to_string()),
         }
     }
 }

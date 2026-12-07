@@ -4,9 +4,11 @@
 //! - [`model`]: plain input and output types (no database types).
 //! - [`rules`]: contract terms and tolerances.
 //! - [`matcher`]: the algorithm, a pure function.
+//! - [`store`]: runs in Postgres (load a snapshot, run the matcher, write the results).
 
 pub mod matcher;
 pub mod model;
 pub mod rules;
+pub mod store;
 
 pub use matcher::reconcile;

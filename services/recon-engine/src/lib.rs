@@ -44,5 +44,11 @@ pub fn app(state: AppState) -> Router {
             post(routes::imports::create).layer(DefaultBodyLimit::max(state.max_upload_bytes)),
         )
         .route("/imports/{id}", get(routes::imports::get))
+        .route("/recon-runs", post(routes::recon_runs::create))
+        .route("/recon-runs/{id}", get(routes::recon_runs::get))
+        .route(
+            "/recon-runs/{id}/exceptions",
+            get(routes::recon_runs::exceptions),
+        )
         .with_state(state)
 }

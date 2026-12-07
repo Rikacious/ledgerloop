@@ -1,0 +1,566 @@
+//! Reconciliation runs in Postgres: load a consistent snapshot, run the pure matcher on a
+//! blocking thread, write the results. No HTTP here, so a background job (week 3) can call
+//! [`run`] unchanged.
+//!
+//! Flow:
+//! 1. Load all three inputs in one `REPEATABLE READ, READ ONLY` transaction, so orders,
+//!    settlement lines and bank rows come from the same snapshot even if an import commits
+//!    meanwhile.
+//! 2. Record the run as `running`.
+//! 3. `reconcile` in `spawn_blocking` (CPU-bound; it must not stall the async runtime).
+//! 4. One transaction: matches and exceptions in UNNEST batches, counts, status
+//!    `succeeded`. If step 3 or 4 fails, the run is marked `failed` with the error.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::Serialize;
+use sqlx::{PgPool, Postgres, Transaction};
+
+use super::model::{
+    BankRow, BatchMatch, Exception, ExceptionKind, Input, Order, OrderMatch, Output,
+    SettlementLine, TxnType,
+};
+use super::reconcile;
+use super::rules::Tolerances;
+use crate::importer::INSERT_BATCH_ROWS;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("matcher task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+/// Exceptions of one kind in a run.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct KindTotal {
+    pub count: i64,
+    /// Sum of `delta_paise`: the ₹ at stake for this kind.
+    pub delta_paise: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunSummary {
+    pub id: i64,
+    pub status: String,
+    pub as_of: NaiveDate,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub elapsed_ms: Option<i64>,
+    pub error: Option<String>,
+    pub orders_matched: i32,
+    pub orders_unmatched: i32,
+    pub batches_matched: i32,
+    pub batches_unmatched: i32,
+    pub bank_rows_unmatched: i32,
+    pub exceptions_total: i32,
+    /// Keyed by kind name; kinds with no exceptions are left out.
+    pub exceptions_by_kind: BTreeMap<String, KindTotal>,
+}
+
+#[derive(sqlx::FromRow)]
+struct RunRecord {
+    id: i64,
+    status: String,
+    as_of: NaiveDate,
+    started_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
+    elapsed_ms: Option<i64>,
+    error: Option<String>,
+    orders_matched: i32,
+    orders_unmatched: i32,
+    batches_matched: i32,
+    batches_unmatched: i32,
+    bank_rows_unmatched: i32,
+    exceptions_total: i32,
+}
+
+/// One stored exception, as the API returns it.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct StoredException {
+    pub id: i64,
+    pub kind: String,
+    pub severity: String,
+    pub delta_paise: i64,
+    pub exception_key: String,
+    pub order_ref: Option<String>,
+    pub payment_id: Option<String>,
+    pub txn_id: Option<String>,
+    pub settlement_id: Option<String>,
+    pub bank_transaction_id: Option<i64>,
+    pub bank_ref: Option<String>,
+    pub bank_date: Option<NaiveDate>,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExceptionPage {
+    pub run_id: i64,
+    pub exceptions: Vec<StoredException>,
+    /// Pass as `after_id` to get the next page; `null` on the last page.
+    pub next_after_id: Option<i64>,
+}
+
+/// Start, compute and store a run. `as_of` defaults to the latest bank value date.
+pub async fn run(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<RunSummary, RunError> {
+    let started = Instant::now();
+    let input = load_input(pool, as_of).await?;
+
+    let run_id: i64 = sqlx::query_scalar("INSERT INTO recon_runs (as_of) VALUES ($1) RETURNING id")
+        .bind(input.as_of)
+        .fetch_one(pool)
+        .await?;
+
+    if let Err(e) = compute_and_store(pool, run_id, input, started).await {
+        // Best effort: the original error matters more than a failure to record it.
+        let recorded = sqlx::query(
+            "UPDATE recon_runs SET status = 'failed', finished_at = now(), error = $2
+             WHERE id = $1",
+        )
+        .bind(run_id)
+        .bind(e.to_string())
+        .execute(pool)
+        .await;
+        if let Err(db) = recorded {
+            tracing::error!(run_id, error = %db, "could not mark run as failed");
+        }
+        return Err(e);
+    }
+    get_run(pool, run_id)
+        .await?
+        .ok_or_else(|| RunError::Invalid(format!("run {run_id} vanished")))
+}
+
+async fn compute_and_store(
+    pool: &PgPool,
+    run_id: i64,
+    input: Input,
+    started: Instant,
+) -> Result<(), RunError> {
+    let output =
+        tokio::task::spawn_blocking(move || reconcile(&input, &Tolerances::default())).await?;
+
+    let mut tx = pool.begin().await?;
+    insert_order_matches(&mut tx, run_id, &output.order_matches).await?;
+    insert_batch_matches(&mut tx, run_id, &output.batch_matches).await?;
+    insert_exceptions(&mut tx, run_id, &output.exceptions).await?;
+
+    let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let c = &output.counts;
+    sqlx::query(
+        "UPDATE recon_runs
+         SET status = 'succeeded', finished_at = now(), elapsed_ms = $2,
+             orders_matched = $3, orders_unmatched = $4, batches_matched = $5,
+             batches_unmatched = $6, bank_rows_unmatched = $7, exceptions_total = $8
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(elapsed_ms)
+    .bind(count(c.orders_matched)?)
+    .bind(count(c.orders_unmatched)?)
+    .bind(count(c.batches_matched)?)
+    .bind(count(c.batches_unmatched)?)
+    .bind(count(c.bank_rows_unmatched)?)
+    .bind(count(output.exceptions.len())?)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    log_run(run_id, &output, elapsed_ms);
+    Ok(())
+}
+
+fn log_run(run_id: i64, output: &Output, elapsed_ms: i64) {
+    tracing::info!(
+        run_id,
+        orders_matched = output.counts.orders_matched,
+        batches_matched = output.counts.batches_matched,
+        exceptions = output.exceptions.len(),
+        elapsed_ms,
+        "reconciliation run completed"
+    );
+}
+
+fn count(n: usize) -> Result<i32, RunError> {
+    i32::try_from(n).map_err(|_| RunError::Invalid("count does not fit in INTEGER".into()))
+}
+
+// ---------------------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------------------
+
+#[derive(sqlx::FromRow)]
+struct LineRecord {
+    id: i64,
+    txn_id: String,
+    txn_type: String,
+    payment_id: String,
+    order_ref: String,
+    settlement_id: String,
+    settlement_utr: Option<String>,
+    settled_on: NaiveDate,
+    txn_at: DateTime<Utc>,
+    method: String,
+    gross_paise: i64,
+    fee_paise: i64,
+    gst_paise: i64,
+    net_paise: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct BankRecord {
+    id: i64,
+    value_date: NaiveDate,
+    narration: String,
+    ref_no: Option<String>,
+    amount_paise: i64,
+    row_fingerprint: Vec<u8>,
+}
+
+async fn load_input(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<Input, RunError> {
+    let mut tx = pool.begin().await?;
+    // Must be the first statement of the transaction.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+
+    let orders = sqlx::query_as::<_, (i64, String, NaiveDate, i64, String, String, i64)>(
+        "SELECT id, order_id, business_date, amount_paise, payment_method, payment_id,
+                refunded_paise
+         FROM orders",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(
+        |(
+            id,
+            order_id,
+            business_date,
+            amount_paise,
+            payment_method,
+            payment_id,
+            refunded_paise,
+        )| {
+            Order {
+                id,
+                order_id,
+                business_date,
+                amount_paise,
+                payment_method,
+                payment_id,
+                refunded_paise,
+            }
+        },
+    )
+    .collect();
+
+    let lines = sqlx::query_as::<_, LineRecord>(
+        "SELECT id, txn_id, txn_type, payment_id, order_ref, settlement_id, settlement_utr,
+                settled_on, txn_at, method, gross_paise, fee_paise, gst_paise, net_paise
+         FROM settlement_lines",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| SettlementLine {
+        id: r.id,
+        txn_id: r.txn_id,
+        // The schema's CHECK allows only these two values.
+        txn_type: if r.txn_type == "refund" {
+            TxnType::Refund
+        } else {
+            TxnType::Payment
+        },
+        payment_id: r.payment_id,
+        order_ref: r.order_ref,
+        settlement_id: r.settlement_id,
+        settlement_utr: r.settlement_utr,
+        settled_on: r.settled_on,
+        txn_at: r.txn_at,
+        method: r.method,
+        gross_paise: r.gross_paise,
+        fee_paise: r.fee_paise,
+        gst_paise: r.gst_paise,
+        net_paise: r.net_paise,
+    })
+    .collect();
+
+    let bank_rows = sqlx::query_as::<_, BankRecord>(
+        "SELECT id, value_date, narration, ref_no, credit_paise - debit_paise AS amount_paise,
+                row_fingerprint
+         FROM bank_transactions",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| BankRow {
+        id: r.id,
+        value_date: r.value_date,
+        narration: r.narration,
+        ref_no: r.ref_no,
+        amount_paise: r.amount_paise,
+        // The schema guarantees 32 bytes.
+        fingerprint: r.row_fingerprint.try_into().unwrap_or([0; 32]),
+    })
+    .collect::<Vec<_>>();
+
+    let as_of = match as_of {
+        Some(day) => day,
+        None => default_as_of(&mut tx).await?,
+    };
+    tx.commit().await?;
+
+    Ok(Input {
+        as_of,
+        orders,
+        lines,
+        bank_rows,
+    })
+}
+
+/// The latest day the data covers: the last bank value date, else the last settlement day,
+/// else today in IST.
+async fn default_as_of(tx: &mut Tx<'_>) -> Result<NaiveDate, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(
+             (SELECT max(value_date) FROM bank_transactions),
+             (SELECT max(settled_on) FROM settlement_lines),
+             (now() AT TIME ZONE 'Asia/Kolkata')::date)",
+    )
+    .fetch_one(&mut **tx)
+    .await
+}
+
+// ---------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------
+
+type Tx<'a> = Transaction<'a, Postgres>;
+
+async fn insert_order_matches(
+    tx: &mut Tx<'_>,
+    run_id: i64,
+    matches: &[OrderMatch],
+) -> Result<(), sqlx::Error> {
+    for chunk in matches.chunks(INSERT_BATCH_ROWS) {
+        sqlx::query(
+            "INSERT INTO order_settlement_matches (run_id, order_id, settlement_line_id, method)
+             SELECT $1, u.* FROM UNNEST($2::int8[], $3::int8[], $4::text[]) AS u",
+        )
+        .bind(run_id)
+        .bind(chunk.iter().map(|m| m.order_id).collect::<Vec<_>>())
+        .bind(
+            chunk
+                .iter()
+                .map(|m| m.settlement_line_id)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            chunk
+                .iter()
+                .map(|m| match m.method {
+                    super::model::OrderMatchMethod::PaymentId => "payment_id",
+                    super::model::OrderMatchMethod::OrderRef => "order_ref",
+                })
+                .collect::<Vec<_>>(),
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_batch_matches(
+    tx: &mut Tx<'_>,
+    run_id: i64,
+    matches: &[BatchMatch],
+) -> Result<(), sqlx::Error> {
+    for chunk in matches.chunks(INSERT_BATCH_ROWS) {
+        sqlx::query(
+            "INSERT INTO batch_bank_matches (run_id, settlement_id, bank_transaction_id, method,
+                 batch_net_paise, bank_amount_paise)
+             SELECT $1, u.*
+             FROM UNNEST($2::text[], $3::int8[], $4::text[], $5::int8[], $6::int8[]) AS u",
+        )
+        .bind(run_id)
+        .bind(
+            chunk
+                .iter()
+                .map(|m| m.settlement_id.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            chunk
+                .iter()
+                .map(|m| m.bank_transaction_id)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            chunk
+                .iter()
+                .map(|m| match m.method {
+                    super::model::BatchMatchMethod::Utr => "utr",
+                    super::model::BatchMatchMethod::AmountWindow => "amount_window",
+                    super::model::BatchMatchMethod::AmountTolerance => "amount_tolerance",
+                })
+                .collect::<Vec<_>>(),
+        )
+        .bind(chunk.iter().map(|m| m.batch_net_paise).collect::<Vec<_>>())
+        .bind(
+            chunk
+                .iter()
+                .map(|m| m.bank_amount_paise)
+                .collect::<Vec<_>>(),
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_exceptions(
+    tx: &mut Tx<'_>,
+    run_id: i64,
+    exceptions: &[Exception],
+) -> Result<(), sqlx::Error> {
+    for chunk in exceptions.chunks(INSERT_BATCH_ROWS) {
+        let text = |f: fn(&Exception) -> &Option<String>| {
+            chunk.iter().map(|e| f(e).as_deref()).collect::<Vec<_>>()
+        };
+        sqlx::query(
+            "INSERT INTO exceptions (run_id, kind, severity, delta_paise, exception_key,
+                 order_ref, payment_id, txn_id, settlement_id, bank_transaction_id, bank_ref,
+                 bank_date, detail)
+             SELECT $1, u.*
+             FROM UNNEST($2::text[], $3::text[], $4::int8[], $5::text[], $6::text[],
+                         $7::text[], $8::text[], $9::text[], $10::int8[], $11::text[],
+                         $12::date[], $13::text[]) AS u",
+        )
+        .bind(run_id)
+        .bind(chunk.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>())
+        .bind(
+            chunk
+                .iter()
+                .map(|e| e.severity.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(chunk.iter().map(|e| e.delta_paise).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|e| e.key.as_str()).collect::<Vec<_>>())
+        .bind(text(|e| &e.order_ref))
+        .bind(text(|e| &e.payment_id))
+        .bind(text(|e| &e.txn_id))
+        .bind(text(|e| &e.settlement_id))
+        .bind(
+            chunk
+                .iter()
+                .map(|e| e.bank_transaction_id)
+                .collect::<Vec<_>>(),
+        )
+        .bind(text(|e| &e.bank_ref))
+        .bind(chunk.iter().map(|e| e.bank_date).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|e| e.detail.as_str()).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------
+
+pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx::Error> {
+    let record: Option<RunRecord> = sqlx::query_as(
+        "SELECT id, status, as_of, started_at, finished_at, elapsed_ms, error, orders_matched,
+                orders_unmatched, batches_matched, batches_unmatched, bank_rows_unmatched,
+                exceptions_total
+         FROM recon_runs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(r) = record else {
+        return Ok(None);
+    };
+
+    let by_kind: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT kind, count(*), coalesce(sum(delta_paise), 0)::int8
+         FROM exceptions WHERE run_id = $1 GROUP BY kind",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(Some(RunSummary {
+        id: r.id,
+        status: r.status,
+        as_of: r.as_of,
+        started_at: r.started_at,
+        finished_at: r.finished_at,
+        elapsed_ms: r.elapsed_ms,
+        error: r.error,
+        orders_matched: r.orders_matched,
+        orders_unmatched: r.orders_unmatched,
+        batches_matched: r.batches_matched,
+        batches_unmatched: r.batches_unmatched,
+        bank_rows_unmatched: r.bank_rows_unmatched,
+        exceptions_total: r.exceptions_total,
+        exceptions_by_kind: by_kind
+            .into_iter()
+            .map(|(kind, count, delta_paise)| (kind, KindTotal { count, delta_paise }))
+            .collect(),
+    }))
+}
+
+/// One page of a run's exceptions in id order (keyset pagination: `id > after_id`), so
+/// pages stay stable and cheap however deep the client goes. `None` if the run doesn't exist.
+pub async fn list_exceptions(
+    pool: &PgPool,
+    run_id: i64,
+    kind: Option<ExceptionKind>,
+    after_id: i64,
+    limit: i64,
+) -> Result<Option<ExceptionPage>, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM recon_runs WHERE id = $1)")
+        .bind(run_id)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(None);
+    }
+
+    // One extra row tells us whether another page follows.
+    let mut exceptions: Vec<StoredException> = sqlx::query_as(
+        "SELECT id, kind, severity, delta_paise, exception_key, order_ref, payment_id, txn_id,
+                settlement_id, bank_transaction_id, bank_ref, bank_date, detail
+         FROM exceptions
+         WHERE run_id = $1 AND id > $2 AND ($3::text IS NULL OR kind = $3)
+         ORDER BY id
+         LIMIT $4",
+    )
+    .bind(run_id)
+    .bind(after_id)
+    .bind(kind.map(ExceptionKind::as_str))
+    .bind(limit + 1)
+    .fetch_all(pool)
+    .await?;
+
+    let more = exceptions.len() as i64 > limit;
+    exceptions.truncate(usize::try_from(limit).unwrap_or(0));
+    let next_after_id = if more {
+        exceptions.last().map(|e| e.id)
+    } else {
+        None
+    };
+    Ok(Some(ExceptionPage {
+        run_id,
+        exceptions,
+        next_after_id,
+    }))
+}

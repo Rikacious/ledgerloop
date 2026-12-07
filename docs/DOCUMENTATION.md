@@ -64,6 +64,10 @@ Week 1:
   - overlapping files are deduplicated by natural key;
   - malformed rows are reported with line, raw text and reason, and never stop the import ([§7.1](#71-ingestion)).
 
+Week 2:
+
+- Reconciliation runs (`POST /recon-runs`, `GET /recon-runs/{id}`, `GET /recon-runs/{id}/exceptions`): orders are matched to settlement lines and settlement batches to bank rows (by UTR, or by amount and date when the UTR is missing), and fees are checked against the contract. Every problem becomes an exception with a kind, a severity and the ₹ at stake ([§7.2](#72-matching-engine), [§7.5](#75-exceptions-workflow)).
+
 ## 4. Architecture
 
 <!-- TODO (as components are built):
@@ -434,6 +438,9 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 | recon | GET | `/health` | Liveness plus database reachability | none | `200` or `503`, JSON (below) |
 | recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
 | recon | GET | `/imports/{id}` | Import counts and rejected rows | `?limit=N` row errors (default 100, max 10,000) | `200` import summary, `404` |
+| recon | POST | `/recon-runs` | Run a reconciliation over everything imported (synchronous in week 2) | optional JSON `{"as_of": "YYYY-MM-DD"}` | `201` run summary, `422` bad body |
+| recon | GET | `/recon-runs/{id}` | A run's status, counts and exceptions per kind | none | `200` run summary, `404` |
+| recon | GET | `/recon-runs/{id}/exceptions` | A run's exceptions, in id order | `?kind=`, `?limit=` (default 1,000, max 10,000), `?after_id=` | `200` page, `404` run, `422` unknown kind |
 
 **`GET /health`** runs `SELECT 1` on the connection pool.
 
@@ -479,6 +486,22 @@ Real response from the 100k benchmark (run 3, 2026-12-07); the `errors` list is 
 | 422 | Unknown kind; wrong header for the kind; empty file; `account_ref` missing for bank or given for another kind |
 
 **`GET /imports/{id}`** returns the same summary, with `duplicate_file: false` and up to `limit` row errors in line order.
+
+**`POST /recon-runs`** loads all imported rows in one consistent snapshot, runs the matcher (§7.2) and stores the matches and exceptions under a new run id (decision 13). The body is optional; `as_of` defaults to the latest bank value date. If the matcher or the write fails, the run is kept with `status: "failed"` and its `error`, and the request returns `500`.
+
+```sh
+curl -X POST http://localhost:8080/recon-runs
+curl -X POST -H "Content-Type: application/json" -d '{"as_of":"2026-12-01"}' http://localhost:8080/recon-runs
+```
+
+<!-- TODO (step 5): paste a real run summary captured from the running API. -->
+Run summary fields: `id, status (running|succeeded|failed), as_of, started_at, finished_at, elapsed_ms, error, orders_matched, orders_unmatched, batches_matched, batches_unmatched, bank_rows_unmatched, exceptions_total, exceptions_by_kind{<kind>: {count, delta_paise}}`.
+
+**`GET /recon-runs/{id}/exceptions`** pages with a keyset cursor: pass the previous page's `next_after_id` as `after_id` (`null` on the last page). Unlike `OFFSET`, a deep page costs the same as the first. Each exception has `id, kind, severity, delta_paise, exception_key, order_ref, payment_id, txn_id, settlement_id, bank_transaction_id, bank_ref, bank_date, detail` (§7.5).
+
+```sh
+curl "http://localhost:8080/recon-runs/1/exceptions?kind=excess_fee&limit=500"
+```
 
 ## 9. Configuration
 
