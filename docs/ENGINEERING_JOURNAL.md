@@ -23,7 +23,7 @@
 | [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | < 15 min |
 | [J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time) | 2026-12-07 | 1 | ingestion | Benchmark: server `elapsed_ms` 1–2% longer than curl's end-to-end time; clock mismatch suspected | open (cause unconfirmed) | < 15 min |
 | [J-005](#j-005-powershell-broke-git-commit-messages-twice) | 2026-12-07 | 0–1 | infra | PowerShell 5.1 split a quoted commit message and wrote a BOM into a commit subject | resolved | < 15 min |
-| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (fix awaits decision) | _to confirm_ |
+| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (deferred to week 3) | _to confirm_ |
 | [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | _to confirm_ |
 
 ## Session log
@@ -367,7 +367,7 @@ Each FK check is a trigger that looks up the referenced row with `SELECT … FOR
 | Defer to week 3's profiling work | No change now | Week 3's 1M-order benchmark inherits it |
 
 **Resolution**
-_Open: awaiting the developer's choice._ Measured numbers recorded in DOCUMENTATION §13.
+**Deferred by the developer's choice (2026-12-07):** keep the FKs for now; week 3's profiling and 1M-order benchmark decide between dropping the FKs and not storing per-order matches. Recorded as DOCUMENTATION §14 decision 17; measured numbers are in §13.
 
 **Verification**
 _To do after the fix:_ re-run the 3 timed 100k runs and compare `write_ms`.
