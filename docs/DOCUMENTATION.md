@@ -310,7 +310,47 @@ SHA-256(file) → already imported? → return the original import (duplicate_fi
 
 ### 7.2 Matching engine
 
-<!-- TODO: Stages in order. For each: the rule, tolerances, how multiple candidates and ties are resolved, time and space complexity. -->
+Code: `services/recon-engine/src/recon/` (`matcher.rs`, `rules.rs`, `model.rs`).
+
+`reconcile(input, tolerances) -> output` is a **pure function** (decision 12): rows in, matches and exceptions out. It does no I/O and reads no clock, and it never depends on HashMap iteration order, so the same input always gives the same output (tested by reversing the input). The database is read once per run, and the results are written in batches.
+
+**Input:** all orders, all settlement lines, and the *gateway* bank rows (narration contains `DEMOPG`; rent, payroll and other noise are out of scope), plus `as_of`. `as_of` is the IST business day the run judges "overdue" against; by default it is the latest bank value date.
+
+**Stage 1: orders ↔ payment lines.** First pass by `payment_id`; second pass by `order_ref` for orders still unmatched. Two passes mean a fallback can never take a line that another order matches exactly. Each line is used at most once; ties go to the earliest `txn_at`, then the lowest id. For each order:
+
+| Check | Raises | Δ |
+|---|---|---|
+| no line, and `business_date + 3 days ≤ as_of` | `missing_settlement` | order amount |
+| line gross < order amount | `partial_payment` | shortfall |
+| `settled_on − business_date > 3` days | `delayed_settlement` | 0 (lag in `detail`) |
+| payment line with no order | `unknown_settlement_line` | line gross |
+
+An order that is unmatched but not yet past T+3 is counted (`orders_unmatched`) but raises nothing: it may still settle.
+
+**Refunds.** Refund lines are grouped by `payment_id` and taken in time order. Once their running total passes the order's `refunded_amount`, each further line (or the part of it over the limit) is a `duplicate_refund`. *Limitation:* if the orders export is older than the gateway report, a genuine later refund looks like a duplicate.
+
+**Fee check** (§7.4) on every payment line.
+
+**Stage 2: settlement batches ↔ bank rows.** A batch is the lines sharing a `settlement_id`: signed net, `settled_on`, UTR. A bank row's amount is signed too (credit − debit), so a refund-only batch matches its recovery debit. A batch that nets to 0 moves no money and is skipped.
+
+| Pass | Rule | Ties / ambiguity |
+|---|---|---|
+| A: UTR | `ref_no = settlement_utr`. The UTR is the gateway's own payout reference, so it decides on its own; a different amount raises `batch_mismatch`. | first unused row |
+| B: exact amount | bank row has **no** UTR, `value_date` in `[settled_on, settled_on + 2]`, amount = batch net | nearest date, then lowest id |
+| C: tolerance | no UTR, same window, \|amount − net\| ≤ max(1% of \|net\|, ₹1), same sign; raises `batch_mismatch` | accepted **only if** the batch has exactly one candidate *and* that row has exactly one candidate batch; otherwise both stay unmatched (decision 14) |
+
+Leftovers: an unmatched gateway bank row is an `orphan_bank_credit` (Δ = amount), and an unmatched batch is a `missing_payout` (Δ = |net|). A row that *has* a UTR matching no batch is never used by passes B or C: a reference pointing nowhere is unexplained money, not a fallback candidate.
+
+**Complexity** (n orders and lines, b batches, r gateway bank rows):
+- stage 1, refunds and the fee check are O(n) hash lookups, plus O(n log n) to sort for determinism;
+- pass A is O(b + r);
+- passes B and C are O(b × r) scans. This is fine at one batch per day (≈ 36 batches for 100k orders over 30 days); an interval index would replace it if batches per day grew.
+- Memory: the whole run's input is in memory (decision 12).
+
+**Tests:**
+- `matcher.rs` unit tests: one or more per exception kind and per pass, including an ambiguous no-UTR case that must stay unmatched;
+- `tests/matcher_props.rs` (proptest): consistent random data raises nothing; on damaged data, nothing is matched twice, deltas are ≥ 0, and the counts add up;
+- `tests/matcher_fixtures.rs`: on the committed generator fixtures, the exceptions equal `ground_truth.csv` exactly, ₹ amounts included.
 
 ### 7.3 Many-to-one settlement matching
 
@@ -318,7 +358,7 @@ SHA-256(file) → already imported? → return the original import (duplicate_fi
 
 ### 7.4 Fee validation
 
-<!-- TODO (week 2): tolerance, and how the recon engine applies the check. -->
+**The check** (`recon/rules.rs`, `matcher.rs`): for every payment line, the expected fee and GST are computed with the rule below from the line's gross and the contracted MDR for its method. If `(fee + gst) − expected > 1 paisa`, an `excess_fee` exception is raised, with Δ = the difference. The 1-paisa tolerance absorbs a gateway rounding GST differently. The smallest overcharge the generator injects (+50 bps on a ₹49 order) is 24 paise, so the tolerance cannot hide a real one. An undercharge costs the merchant nothing and is not flagged. Contract rates are constants mirrored from the generator (a known duplication; a per-merchant contracts table is future work).
 
 **Rounding rule** (already used by the data generator, `tools/datagen/src/datagen/rules.py`). All in integer paise, rounded **half-up, once per transaction**:
 
@@ -337,7 +377,28 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 
 ### 7.5 Exceptions workflow
 
-<!-- TODO: Exception kinds (map each to an anomaly type), severity rules, ₹ delta, statuses (open / in review / resolved / ignored), how a user resolves one. -->
+<!-- TODO (week 3): statuses (open / in review / resolved / ignored), how a user resolves one, carrying status forward between runs by exception_key. -->
+
+**Kinds** (each injected anomaly type has its own kind; two more exist for real-world cases the generator never creates):
+
+| Kind | Anomaly type | Δ (₹ at stake) | `exception_key` |
+|---|---|---|---|
+| `missing_settlement` | missing_settlement | order amount | `missing_settlement:<payment_id>` |
+| `partial_payment` | partial_payment | shortfall | `partial_payment:<payment_id>` |
+| `excess_fee` | excess_fee | charged − expected (fee + GST) | `excess_fee:<txn_id>` |
+| `delayed_settlement` | delayed_settlement | 0 (cash-flow delay; lag in `detail`) | `delayed_settlement:<payment_id>` |
+| `duplicate_refund` | duplicate_refund | refund amount over the order's refunded total | `duplicate_refund:<txn_id>` |
+| `batch_mismatch` | batch_mismatch | \|bank − batch net\| | `batch_mismatch:<settlement_id>` |
+| `orphan_bank_credit` | orphan_bank_credit | \|bank amount\| | `orphan_bank_credit:<bank row fingerprint>` |
+| `unknown_settlement_line` | (not injected) | \|line gross\| | `unknown_settlement_line:<txn_id>` |
+| `missing_payout` | (not injected) | \|batch net\| | `missing_payout:<settlement_id>` |
+
+Δ is never negative; the direction (over- or under-paid) is in `detail`. `exception_key` is stable across runs (bank rows use their import fingerprint, which doesn't change), so week 3 can carry a status from one run to the next.
+
+**Severity:**
+- `high`: Δ ≥ ₹10,000;
+- `medium`: Δ ≥ ₹500, or the kind is `orphan_bank_credit` or `missing_payout`, whatever the amount (money with no explanation is an audit risk);
+- `low`: everything else, including `delayed_settlement` (Δ 0).
 
 ### 7.6 Background jobs
 
@@ -605,6 +666,11 @@ Batch-level rates are higher because there is only one batch per day: 30 days gi
 | 9 | Week 1 bulk insert = batched `INSERT … SELECT FROM UNNEST(…) ON CONFLICT DO NOTHING` | Row-by-row INSERT; COPY via staging table | A reasonable baseline that also handles natural-key dedup in one statement. Week 3's COPY then gives an honest before/after number. | 2026-12-07 |
 | 10 | Generator: a net-negative batch becomes a bank **debit** ("refund recovery") | No bank row for non-positive batches | At the end of the window only refunds settle, so batches go negative; with no bank row, the matcher would raise false "unmatched batch" exceptions. Now every batch has exactly one bank row equal to its net. Found by a failing invariant test; see J-002. | 2026-12-07 |
 | 11 | Anomaly counts are exact (`round(rate × population)`), with at most one anomaly per entity | Independent coin flip per entity | Exact counts make tests deterministic, and one cause per entity makes precision/recall unambiguous. | 2026-12-07 |
+| 12 | Matcher = pure Rust function over in-memory structs; read once, write results in UNNEST batches | Set-based SQL (`INSERT … SELECT` joins per stage); hybrid (SQL for exact keys, Rust for the rest) | Unit- and property-testable without a database, deterministic, and the one-to-one assignment in the fallback passes is natural in code but awkward in SQL. Week 3's subset-sum needs Rust anyway. Cost: memory proportional to one run's data. | 2026-12-07 |
+| 13 | Snapshot per run: each run recomputes everything under its `run_id`; stable `exception_key` | Incremental state (persistent matches, only new rows processed) | Reproducible and comparable runs; a matcher fix re-evaluates everything. The stable key lets week 3 carry statuses forward. Cost: recomputation on every run. | 2026-12-07 |
+| 14 | Bank rows without a UTR: exact amount in a 2-day window, then a tolerance pass accepted only when the pairing is unique from both sides | Exact amount only; nearest amount, greedy | Catches batch mismatches that arrive without a UTR without ever guessing: an ambiguous case stays unmatched and is reported. Tolerance = max(1% of the batch, ₹1); window = settled_on to +2 days. | 2026-12-07 |
+| 15 | Eval reads exceptions through the API (`GET /recon-runs/{id}/exceptions`); runs are synchronous in week 2 | Eval queries Postgres directly; a CLI that writes a CSV | The eval depends only on the public contract, not the schema, and exercises the same API weeks 3–5 build on. | 2026-12-07 |
+| 16 | Defaults: fee tolerance 1 paisa; `missing_settlement` only once `business_date + 3 ≤ as_of` (default `as_of` = latest bank date); severity high ≥ ₹10,000, medium ≥ ₹500 or unexplained money | Zero tolerance; no `as_of` cut-off | A cut-off prevents false "missing" reports for orders still inside their settlement window; a 1-paisa tolerance absorbs rounding differences but can't hide the smallest real overcharge (24 paise). | 2026-12-07 |
 
 ## 15. Security and privacy
 

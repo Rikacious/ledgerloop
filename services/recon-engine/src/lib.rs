@@ -8,6 +8,7 @@ pub mod error;
 pub mod importer;
 pub mod ingest;
 pub mod money;
+pub mod recon;
 mod routes;
 
 use axum::Router;
