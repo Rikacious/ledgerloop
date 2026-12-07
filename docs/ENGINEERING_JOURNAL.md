@@ -18,15 +18,18 @@
 
 | ID | Date | Week | Component | Problem (one line) | Status | Time spent |
 |---|---|---|---|---|---|---|
-| [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191) | 2026-12-07 | 0 | infra | sqlx-cli 0.9.1 refused to install on rustc 1.91; forced a Rust/sqlx version decision | resolved | _to confirm_ |
-| [J-002](#j-002-refund-only-batches-at-the-end-of-the-window-had-no-bank-row) | 2026-12-07 | 1 | datagen | Net-negative (refund-only) batches had no bank row; would cause false exceptions | resolved | _to confirm_ |
-| [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | _to confirm_ |
+| [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191) | 2026-12-07 | 0 | infra | sqlx-cli 0.9.1 refused to install on rustc 1.91; forced a Rust/sqlx version decision | resolved | < 15 min |
+| [J-002](#j-002-refund-only-batches-at-the-end-of-the-window-had-no-bank-row) | 2026-12-07 | 1 | datagen | Net-negative (refund-only) batches had no bank row; same test run: `parse_rupees` accepted `"--5"` | resolved | < 15 min |
+| [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | < 15 min |
+| [J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time) | 2026-12-07 | 1 | ingestion | Benchmark: server `elapsed_ms` 1–2% longer than curl's end-to-end time; clock mismatch suspected | open (cause unconfirmed) | < 15 min |
+| [J-005](#j-005-powershell-broke-git-commit-messages-twice) | 2026-12-07 | 0–1 | infra | PowerShell 5.1 split a quoted commit message and wrote a BOM into a commit subject | resolved | < 15 min |
 
 ## Session log
 
 | Date | What got done | Blockers | Next step |
 |---|---|---|---|
 | 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run. Added `docs/daily-reports/` (entry 001) and made `/session-end` write a daily report. | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
+| 2026-12-07 (2) | Week 1 complete: datagen (formats, 7 anomaly types, ground truth, malformed rows), ingestion schema, float-free Rust parsers, idempotent `POST/GET /imports`, 100k benchmark (orders 21,490 rows/s, settlements 19,050 rows/s; 0 rows on re-import; 203/203 malformed rows reported). Pushed; CI green. Journal J-002 to J-005. | sqlx 0.9 `SqlSafeStr` (J-003); unexplained server-vs-curl clock gap (J-004) | Week 2: agree the matching approach (stages 1–3, exceptions) before implementing |
 
 ---
 
@@ -81,7 +84,7 @@ What Claude Code suggested, and what I decided.
 - **Build-plan week:** 0
 - **Component:** infra
 - **Severity:** minor
-- **Time spent:** _to confirm with developer_
+- **Time spent:** < 15 min
 
 **Context**
 Installing the Week 0 prerequisites. The crate was written against sqlx 0.8, and sqlx-cli was being installed with `cargo install sqlx-cli --no-default-features --features rustls,postgres`. The local toolchain was rustc 1.91.0.
@@ -129,7 +132,7 @@ Claude Code found the version mismatch and the hidden local-vs-CI clippy drift, 
 - **Build-plan week:** 1
 - **Component:** datagen
 - **Severity:** minor
-- **Time spent:** _to confirm with developer_
+- **Time spent:** < 15 min (both bugs below)
 
 **Context**
 Writing invariant tests for the clean (anomaly-free) generator: every settlement batch should have exactly one bank credit equal to its net.
@@ -173,13 +176,24 @@ Synthetic data has edge effects at the boundaries of its window. An invariant te
 **AI assistance**
 Claude Code wrote the failing invariant test, found the negative tail batches with a debug script, and proposed the refund-recovery debit.
 
+**Second bug in the same test run: `parse_rupees` accepted `"--5"`**
+- **Problem:** the list of inputs that must be rejected caught it:
+  ```
+  test_parse_rupees_rejects_malformed[--5]
+  E       Failed: DID NOT RAISE ValueError
+  ```
+- **Root cause:** `cleaned.lstrip("+-")` strips *every* leading `+` or `-` character, not one prefix, so `"--5"` parsed as −5.
+- **Resolution:** strip exactly one sign (`if cleaned[:1] in ("+", "-"): cleaned = cleaned[1:]`). The Rust `parse_rupees` has the same case in its `rejects_malformed` test. Commit `537422d`.
+- **Verification:** the test failed before the fix and passes after it.
+- **Lesson:** for a parser, the inputs that must be rejected matter as much as the ones that must parse. `lstrip` takes a set of characters, not a prefix.
+
 ### J-003: sqlx 0.9 refused SQL built with format!
 
 - **Date:** 2026-12-07
 - **Build-plan week:** 1
 - **Component:** ingestion
 - **Severity:** minor
-- **Time spent:** _to confirm with developer_
+- **Time spent:** < 15 min
 
 **Context**
 Writing `importer.rs` for the Step 5 import API. Several queries return the same `imports` columns, so the column list was kept in one `const RECORD_COLUMNS: &str` and spliced in with `format!`, so it couldn't drift between queries.
@@ -229,6 +243,76 @@ sqlx 0.9 makes "SQL text is static, data goes through bind parameters" a compile
 **AI assistance**
 Claude Code first wrote the `format!` version, then read the compiler note and replaced it with the `concat!` macro instead of using `AssertSqlSafe`.
 
+### J-004: Server import time was longer than curl's end-to-end time
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 1
+- **Component:** ingestion
+- **Severity:** minor
+- **Time spent:** < 15 min
+
+**Context**
+Week 1 baseline benchmark: the 100k files were imported 3 times into the release API running in Docker. Both the server's `elapsed_ms` and curl's `%{time_total}` on the Windows host were recorded.
+
+**Problem**
+In all 6 runs, the time the server measured inside the request was *longer* than the time curl measured for the whole request:
+
+| Run | orders: server / curl | settlements: server / curl |
+|---|---|---|
+| 1 | 4,866 ms / 4.794 s | 5,501 ms / 5.444 s |
+| 2 | 4,694 ms / 4.658 s | 5,371 ms / 5.293 s |
+| 3 | 4,708 ms / 4.654 s | 5,493 ms / 5.387 s |
+
+**Investigation**
+A part can't take longer than the whole, so the two numbers aren't on the same clock. The server times with `Instant` inside the Docker Desktop VM (WSL2); curl runs on the Windows host. The gap is a steady 1–2% in every run, which points to the clocks running at slightly different rates rather than to random noise. **I did not test this further.**
+
+**Root cause**
+Suspected, not confirmed: the guest and host clocks run at different rates.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Report server `elapsed_ms` | Excludes network and upload | Its clock is the questionable one |
+| Report curl end-to-end time | Host clock; what a user actually waits | Includes upload time over localhost |
+| Investigate the VM clock first | Finds the real cause | Not needed for a baseline |
+
+**Resolution**
+The curl times are the primary numbers, and the discrepancy is recorded in DOCUMENTATION §13. Commit `84b5179`. Still open: confirm the cause, for example by timing a fixed `sleep` inside the container against the host.
+
+**Verification**
+None yet. The cause is unconfirmed.
+
+**Lesson / interview takeaway**
+Check measurements for plausibility. When two timers disagree in a way that can't happen, you're comparing two clocks, and you should say so rather than quietly picking one.
+
+### J-005: PowerShell broke git commit messages twice
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 0–1
+- **Component:** infra
+- **Severity:** minor
+- **Time spent:** < 15 min
+
+**Problem**
+1. A `git commit -m` message containing double quotes was split into separate arguments, so the commit failed:
+   ```
+   error: pathspec 'stop' did not match any file(s) known to git
+   ```
+2. Later, a message file written with `Set-Content -Encoding utf8` started with a UTF-8 BOM. The BOM became an invisible first character of commit `0fc4742`'s subject.
+
+**Root cause**
+Windows PowerShell 5.1 passes quotes inside native-command arguments through incorrectly, and its `utf8` encoding always writes a BOM.
+
+**Resolution**
+Commit messages always go through `git commit -F <file>`, with the file written as UTF-8 *without* a BOM. The commit with the BOM was mine and not yet pushed, so I amended it to `13e8c01`.
+
+**Verification**
+`git cat-file -p HEAD`: the first byte of the subject is `0x64` (`d`), not `EF BB BF`.
+
+**Lesson / interview takeaway**
+On Windows, don't pass free text to a native command as an argument. Write it to a file, and check the bytes when the output looks wrong.
+
 ---
 
 ## Week reviews
@@ -258,6 +342,29 @@ WEEK REVIEW TEMPLATE
 - **Slipped (and why):** nothing.
 - **Metrics snapshot:** none yet. The first measured number (import rows/sec) comes in Week 1.
 - **Biggest problem this week:** [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191), sqlx-cli refused to install on rustc 1.91. It led to moving to Rust 1.100.1 and sqlx 0.9.
+- **What I'd do differently:** nothing significant; the setup went as planned.
+
+### Week 1 review (2026-12-07)
+- **Planned:** three input formats; `tools/datagen` with anomalies and `ground_truth.csv`; schema and migrations with money in `BIGINT` paise; an idempotent import endpoint; malformed rows reported; baseline import speed.
+- **Done:** everything planned, in 6 steps (commits `537422d` … `84b5179`).
+  - datagen: clean data, then 7 anomaly types at exact counts, with ground truth and malformed copies of rows.
+  - Schema: a typed table per source, with natural keys.
+  - Float-free parsers, `POST /imports` and `GET /imports/{id}`.
+
+  DoD met, on 100k orders (seed 42, 30 days), 2026-12-07:
+  - all 3 files imported: 100,000 orders, 102,530 settlement lines, 48 bank rows;
+  - re-importing them creates **0 new rows** (`duplicate_file: true`);
+  - **203 / 203** malformed rows are reported, with line numbers identical to `malformed.csv`;
+  - CI [run 47798182355](https://github.com/Rikacious/ledgerloop/actions/runs/47798182355) is green.
+- **Slipped (and why):** nothing.
+- **Metrics snapshot:**
+  - import throughput (median of 3, end to end): orders 21,490 rows/s, settlements 19,050 rows/s;
+  - 100k dataset generated in 1.9 s;
+  - tests: 32 Rust, 51 Python.
+- **Biggest problem this week:** [J-002](#j-002-refund-only-batches-at-the-end-of-the-window-had-no-bank-row). An invariant test exposed refund-only batches with no bank row, which would have shown up as false exceptions in Week 2.
+- **Not done / carried over:**
+  - the cause of the server-vs-curl clock gap is unconfirmed ([J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time));
+  - there are only ~36 settlement batches at 100k/30 days, so `batch_mismatch` (3) and `orphan_bank_credit` (4) have very few samples for Week 2 scoring.
 - **What I'd do differently:** _developer to fill in_
 
 ---

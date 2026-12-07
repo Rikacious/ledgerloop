@@ -447,7 +447,19 @@ curl "http://localhost:8080/imports/1?limit=500"   # counts + rejected rows
 <!-- TODO: unit tests, property-based tests (matcher invariants), eval suite against ground truth, as they are added. -->
 
 - **Integration tests (Rust):** `services/recon-engine/tests/`. The router is called in-process with `tower::ServiceExt::oneshot`, so no port is bound. `#[sqlx::test]` creates a throwaway database per test on the server named by `DATABASE_URL` and applies `migrations/` to it.
-- **Python:** pytest across the uv workspace (`tools/`, `services/`), with importlib import mode.
+- **Unit tests (Rust):** in-module `#[cfg(test)]` tests for money parsing and each CSV parser, with a good row and every defect type, plus a **proptest** round trip (`paise → formatted string → paise`, plain and Indian grouping).
+- **Database tests (Rust):**
+  - `tests/schema.rs` checks that the `CHECK` and `UNIQUE` constraints reject bad rows;
+  - `tests/parse_fixtures.rs` checks that the committed fixtures parse with exactly the rejected lines listed in their `malformed.csv`;
+  - `tests/imports.rs` runs the import end to end: counts, re-import, overlap dedup, paged errors, 413.
+- **Fixtures:** `services/recon-engine/tests/fixtures/small/`, generated with `uv run datagen --orders 600 --days 30 --seed 7 --malformed-rate 0.03` and committed. They're synthetic and small.
+- **Python:** pytest across the uv workspace (`tools/`, `services/`), with importlib import mode. datagen tests cover:
+  - money helpers;
+  - clean-data invariants: one bank row per batch equal to its net, the fee rule, a consistent running balance;
+  - byte-identical output for the same seed;
+  - exact anomaly counts and a matching ground truth;
+  - malformed lines that match `malformed.csv`.
+- **Counts (2026-12-07):** 32 Rust tests, 51 Python tests.
 - **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), two jobs:
   - *rust:* Postgres 16 service container; `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
   - *python:* `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
