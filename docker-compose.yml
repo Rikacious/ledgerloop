@@ -1,0 +1,41 @@
+# Local development stack: Postgres 16 + recon-engine API.
+#   docker compose up --build
+#   curl http://localhost:8080/health
+#
+# The credentials below are for local development only. Real deployments
+# must take them from secrets, not from this file.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ledgerloop
+      POSTGRES_PASSWORD: ledgerloop
+      POSTGRES_DB: ledgerloop
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledgerloop -d ledgerloop"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build:
+      context: ./services/recon-engine
+    environment:
+      DATABASE_URL: postgres://ledgerloop:ledgerloop@db:5432/ledgerloop
+      BIND_ADDR: 0.0.0.0:8080
+      RUST_LOG: info,recon_engine=debug
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        # Wait until Postgres accepts connections, not just until the
+        # container has started. Otherwise the API's startup connect fails.
+        condition: service_healthy
+
+volumes:
+  pgdata:
