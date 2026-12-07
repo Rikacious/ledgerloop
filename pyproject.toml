@@ -25,6 +25,10 @@ line-length = 100
 # E/F: pycodestyle + pyflakes, I: import sorting, UP: modern syntax, B: bugbear
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.isort]
+# Workspace packages are first-party, so their imports get their own block.
+known-first-party = ["datagen"]
+
 [tool.pytest.ini_options]
 testpaths = ["tools", "services"]
 # importlib mode lets several packages each have tests/test_*.py without

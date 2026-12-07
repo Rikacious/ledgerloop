@@ -4,6 +4,9 @@ target/
 # Secrets — never commit
 .env
 
+# Generated datasets (reproducible from datagen + seed)
+data/
+
 # Python
 .venv/
 __pycache__/
