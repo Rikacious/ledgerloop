@@ -20,6 +20,7 @@
 |---|---|---|---|---|---|---|
 | [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191) | 2026-12-07 | 0 | infra | sqlx-cli 0.9.1 refused to install on rustc 1.91; forced a Rust/sqlx version decision | resolved | _to confirm_ |
 | [J-002](#j-002-refund-only-batches-at-the-end-of-the-window-had-no-bank-row) | 2026-12-07 | 1 | datagen | Net-negative (refund-only) batches had no bank row; would cause false exceptions | resolved | _to confirm_ |
+| [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | _to confirm_ |
 
 ## Session log
 
@@ -171,6 +172,62 @@ Synthetic data has edge effects at the boundaries of its window. An invariant te
 
 **AI assistance**
 Claude Code wrote the failing invariant test, found the negative tail batches with a debug script, and proposed the refund-recovery debit.
+
+### J-003: sqlx 0.9 refused SQL built with format!
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 1
+- **Component:** ingestion
+- **Severity:** minor
+- **Time spent:** _to confirm with developer_
+
+**Context**
+Writing `importer.rs` for the Step 5 import API. Several queries return the same `imports` columns, so the column list was kept in one `const RECORD_COLUMNS: &str` and spliced in with `format!`, so it couldn't drift between queries.
+
+**Problem**
+The crate stopped compiling:
+
+```
+error[E0277]: dynamic SQL strings should be audited for possible injections
+   --> src\importer.rs:251:20
+251 |       sqlx::query_as(&format!(
+252 | |         "SELECT {RECORD_COLUMNS} FROM imports WHERE kind = $1 AND file_sha256 = $2"
+253 | |     ))
+    | |_____^ dynamic SQL string
+    = help: the trait `sqlx::SqlSafeStr` is not implemented for `&std::string::String`
+    = note: prefer literal SQL strings with bind parameters or `QueryBuilder` to add dynamic data to a query.
+            To bypass this error, manually audit for potential injection vulnerabilities and wrap with `AssertSqlSafe()`.
+    = note: this trait is only implemented for `&'static str`, not all `&str` like the compiler error may suggest
+```
+
+**Investigation**
+1. sqlx 0.8 took any `&str`. sqlx 0.9 (adopted in [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191)) added the `SqlSafeStr` trait. `query`/`query_as` now accept only `&'static str`, or a string wrapped in `AssertSqlSafe`.
+2. The interpolated part was a compile-time constant, so there was no actual injection risk. The type system can't see that, though: `format!` produces a runtime `String`.
+3. `const` concatenation isn't possible with `&str` constants in stable Rust (`concat!` only accepts literals), so `concat!(RECORD_COLUMNS, …)` with a `const` doesn't work either.
+
+**Root cause**
+A deliberate API change in sqlx 0.9: SQL text must be static unless you explicitly assert it's safe. Any SQL built at runtime, even from constants, is rejected.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Wrap with `AssertSqlSafe(format!(…))` | Smallest change | Teaches the codebase that the bypass is normal; a later edit could slip real dynamic input into an "asserted" string |
+| Repeat the column list literally in each query | Plain static strings | Lists can drift apart; a mismatch only shows up at runtime as a decode error |
+| `macro_rules! record_columns` expanding to a string literal, combined with `concat!` | Static `&'static str`, one source of truth, checked at compile time | A macro just for a string is slightly unusual |
+| `QueryBuilder` | Designed for dynamic SQL | Overkill for fixed queries; still builds the SQL at runtime |
+
+**Resolution**
+Chose the `record_columns!()` macro with `concat!`, so every query stays a `&'static str` and the injection check stays meaningful. No `AssertSqlSafe` anywhere in the code. File: `services/recon-engine/src/importer.rs`. Commit `ff428c9`.
+
+**Verification**
+`cargo build`: the E0277 errors are gone. `cargo clippy --all-targets -- -D warnings` is clean, and `cargo test` passes 32/32.
+
+**Lesson / interview takeaway**
+sqlx 0.9 makes "SQL text is static, data goes through bind parameters" a compile-time rule. Work with it, using a macro that still yields a literal, rather than turning it off with the escape hatch; otherwise the guarantee is lost for the whole codebase.
+
+**AI assistance**
+Claude Code first wrote the `format!` version, then read the compiler note and replaced it with the `concat!` macro instead of using `AssertSqlSafe`.
 
 ---
 
