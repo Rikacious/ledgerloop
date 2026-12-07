@@ -53,7 +53,8 @@ ledgerloop/
 ├── docs/
 │   ├── BUILD_PLAN.md          # this file
 │   ├── ENGINEERING_JOURNAL.md # report 1: problems and how they were solved
-│   └── DOCUMENTATION.md       # report 2: how the system works
+│   ├── DOCUMENTATION.md       # report 2: how the system works
+│   └── daily-reports/         # per-day explainers + likely interview questions
 └── .claude/commands/          # /journal, /docs-sync, /session-end
 ```
 
