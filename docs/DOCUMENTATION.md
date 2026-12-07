@@ -1,6 +1,6 @@
 # LedgerLoop — Technical Documentation
 
-> **Report 2 of 2.** Describes the system **as built**. Plans are in `BUILD_PLAN.md`; problems and fixes are in `ENGINEERING_JOURNAL.md`.
+> **Report 2 of 3.** Describes the system **as built**. Plans are in `BUILD_PLAN.md`, problems and fixes in `ENGINEERING_JOURNAL.md`, and per-session explainers with interview questions in `daily-reports/`.
 >
 > **Version:** 0.1 · **Last updated:** 2026-12-07
 
@@ -49,13 +49,30 @@
 
 <!-- TODO: Bullet list of SHIPPED features only. Move items here from BUILD_PLAN.md as they are completed. -->
 
+Week 0 (infrastructure only; no business features yet):
+
+- One-command local stack: `docker compose up --build` starts PostgreSQL 16 and the recon-engine API.
+- `GET /health` reports process and database health (200 / 503).
+- Database migrations are embedded in the API binary and applied at startup.
+- CI on every push and PR: Rust fmt/clippy/tests against a real Postgres; Python ruff/pytest.
+
 ## 4. Architecture
 
-<!-- TODO:
-- Mermaid diagram of the system as built.
+<!-- TODO (as components are built):
 - One paragraph per component.
 - Data flow: file upload → import → match → exceptions → report; invoice → extract → validate → review → payable.
 -->
+
+As built (Week 0):
+
+```mermaid
+flowchart LR
+    C[Client] -->|HTTP :8080| API["recon-engine<br/>(Rust, axum)"]
+    API -->|sqlx pool, max 10| DB[(PostgreSQL 16)]
+    API -.->|startup: sqlx::migrate!| DB
+```
+
+The API waits for Postgres to be healthy (compose `service_healthy`), applies the embedded migrations, then serves requests. Nothing is listening until the migrations have finished.
 
 ## 5. Tech stack and why
 
@@ -238,7 +255,12 @@ uv run ruff check . && uv run ruff format --check . && uv run pytest
 
 ## 15. Security and privacy
 
-<!-- TODO: Secrets handling, API keys, masking of real invoices and statements, what data is logged, what is never stored. -->
+<!-- TODO: API keys, masking of real invoices and statements, what data is logged, what is never stored. -->
+
+- **Secrets** come only from environment variables. `.env` is git-ignored; `.env.example` holds placeholders. The credentials in `docker-compose.yml` are for local development only.
+- **`Config` doesn't implement `Debug`**, so `DATABASE_URL` (which contains the password) can't end up in logs through `{:?}`.
+- **The API container runs as a non-root user** (uid 10001) on a slim runtime image containing only the binary and CA certificates.
+- **CI** runs with a read-only `GITHUB_TOKEN` (`permissions: contents: read`).
 
 ## 16. Limitations and future work
 

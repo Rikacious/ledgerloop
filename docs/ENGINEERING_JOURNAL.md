@@ -1,6 +1,6 @@
 # LedgerLoop — Engineering Journal
 
-> **Report 1 of 2.** A running record of every significant problem hit while building LedgerLoop: how it showed up, how it was investigated, and how it was solved. It is also the source for interview stories.
+> **Report 1 of 3.** A running record of every significant problem hit while building LedgerLoop: how it showed up, how it was investigated, and how it was solved. It is also the source for interview stories.
 
 **How entries get written**
 - Run `/journal <what went wrong>` in Claude Code, or
@@ -24,7 +24,7 @@
 
 | Date | What got done | Blockers | Next step |
 |---|---|---|---|
-| 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
+| 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run. Added `docs/daily-reports/` (entry 001) and made `/session-end` write a daily report. | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
 
 ---
 
