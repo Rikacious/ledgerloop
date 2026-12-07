@@ -33,6 +33,9 @@ def main(argv: list[str] | None = None) -> int:
     raw = fetch_exceptions(args.api, args.run_id) if args.api else load_exceptions(args.exceptions)
     report = score(load_truth(args.truth), [from_exception(e) for e in raw])
 
+    # The table contains "₹"; a Windows console defaults to cp1252, which can't encode it.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     print(to_markdown(report))
     if args.json:
         args.json.write_text(json.dumps(to_dict(report), indent=2) + "\n", encoding="utf-8")

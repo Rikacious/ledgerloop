@@ -110,16 +110,17 @@ pub struct ExceptionPage {
 pub async fn run(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<RunSummary, RunError> {
     let started = Instant::now();
     let input = load_input(pool, as_of).await?;
+    let load_ms = millis(started);
 
     let run_id: i64 = sqlx::query_scalar("INSERT INTO recon_runs (as_of) VALUES ($1) RETURNING id")
         .bind(input.as_of)
         .fetch_one(pool)
         .await?;
 
-    if let Err(e) = compute_and_store(pool, run_id, input, started).await {
+    if let Err(e) = compute_and_store(pool, run_id, input, started, load_ms).await {
         // Best effort: the original error matters more than a failure to record it.
         let recorded = sqlx::query(
-            "UPDATE recon_runs SET status = 'failed', finished_at = now(), error = $2
+            "UPDATE recon_runs SET status = 'failed', finished_at = clock_timestamp(), error = $2
              WHERE id = $1",
         )
         .bind(run_id)
@@ -141,20 +142,26 @@ async fn compute_and_store(
     run_id: i64,
     input: Input,
     started: Instant,
+    load_ms: i64,
 ) -> Result<(), RunError> {
+    let matching = Instant::now();
     let output =
         tokio::task::spawn_blocking(move || reconcile(&input, &Tolerances::default())).await?;
+    let match_ms = millis(matching);
 
+    let writing = Instant::now();
     let mut tx = pool.begin().await?;
     insert_order_matches(&mut tx, run_id, &output.order_matches).await?;
     insert_batch_matches(&mut tx, run_id, &output.batch_matches).await?;
     insert_exceptions(&mut tx, run_id, &output.exceptions).await?;
 
-    let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let elapsed_ms = millis(started);
     let c = &output.counts;
+    // clock_timestamp(), not now(): now() is the transaction's start time, which would
+    // record when the write began rather than when the run finished.
     sqlx::query(
         "UPDATE recon_runs
-         SET status = 'succeeded', finished_at = now(), elapsed_ms = $2,
+         SET status = 'succeeded', finished_at = clock_timestamp(), elapsed_ms = $2,
              orders_matched = $3, orders_unmatched = $4, batches_matched = $5,
              batches_unmatched = $6, bank_rows_unmatched = $7, exceptions_total = $8
          WHERE id = $1",
@@ -170,20 +177,35 @@ async fn compute_and_store(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    let write_ms = millis(writing);
 
-    log_run(run_id, &output, elapsed_ms);
+    log_run(
+        run_id,
+        &output,
+        [load_ms, match_ms, write_ms],
+        millis(started),
+    );
     Ok(())
 }
 
-fn log_run(run_id: i64, output: &Output, elapsed_ms: i64) {
+/// Logs the outcome with a per-phase time split (load, match, write), the first thing to
+/// look at when a run is slow.
+fn log_run(run_id: i64, output: &Output, [load_ms, match_ms, write_ms]: [i64; 3], total_ms: i64) {
     tracing::info!(
         run_id,
         orders_matched = output.counts.orders_matched,
         batches_matched = output.counts.batches_matched,
         exceptions = output.exceptions.len(),
-        elapsed_ms,
+        load_ms,
+        match_ms,
+        write_ms,
+        total_ms,
         "reconciliation run completed"
     );
+}
+
+fn millis(since: Instant) -> i64 {
+    i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
 fn count(n: usize) -> Result<i32, RunError> {

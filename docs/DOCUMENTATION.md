@@ -494,8 +494,29 @@ curl -X POST http://localhost:8080/recon-runs
 curl -X POST -H "Content-Type: application/json" -d '{"as_of":"2026-12-01"}' http://localhost:8080/recon-runs
 ```
 
-<!-- TODO (step 5): paste a real run summary captured from the running API. -->
-Run summary fields: `id, status (running|succeeded|failed), as_of, started_at, finished_at, elapsed_ms, error, orders_matched, orders_unmatched, batches_matched, batches_unmatched, bank_rows_unmatched, exceptions_total, exceptions_by_kind{<kind>: {count, delta_paise}}`.
+Real response from the 100k benchmark (run 6, 2026-12-07):
+
+```json
+{
+  "id": 6, "status": "succeeded", "as_of": "2026-12-07",
+  "started_at": "2026-12-07T13:26:00.527917Z", "finished_at": "2026-12-07T13:26:06.867876Z",
+  "elapsed_ms": 6566, "error": null,
+  "orders_matched": 99515, "orders_unmatched": 485,
+  "batches_matched": 36, "batches_unmatched": 0,
+  "bank_rows_unmatched": 4, "exceptions_total": 1715,
+  "exceptions_by_kind": {
+    "batch_mismatch": { "count": 3, "delta_paise": 6180982 },
+    "delayed_settlement": { "count": 485, "delta_paise": 0 },
+    "duplicate_refund": { "count": 59, "delta_paise": 5089800 },
+    "excess_fee": { "count": 194, "delta_paise": 286085 },
+    "missing_settlement": { "count": 485, "delta_paise": 57886600 },
+    "orphan_bank_credit": { "count": 4, "delta_paise": 887657200 },
+    "partial_payment": { "count": 485, "delta_paise": 19743600 }
+  }
+}
+```
+
+`started_at` is when the run row was created (after loading); `finished_at` is when the results were committed (`clock_timestamp()`). `elapsed_ms` covers load, match and write, measured by the server.
 
 **`GET /recon-runs/{id}/exceptions`** pages with a keyset cursor: pass the previous page's `next_after_id` as `after_id` (`null` on the last page). Unlike `OFFSET`, a deep page costs the same as the first. Each exception has `id, kind, severity, delta_paise, exception_key, order_ref, payment_id, txn_id, settlement_id, bank_transaction_id, bank_ref, bank_date, detail` (§7.5).
 
@@ -567,6 +588,15 @@ curl -F kind=bank -F account_ref=ACC-0001 -F file=@data/bench-100k/bank.csv http
 curl "http://localhost:8080/imports/1?limit=500"   # counts + rejected rows
 ```
 
+**Check reconciliation accuracy** (the same script CI runs). It needs the API running on an **empty** database, and it fails if the run sees other data:
+
+```sh
+API=http://localhost:8080 bash scripts/eval_smoke.sh                                  # 5,000 orders / 60 days, seed 11
+API=http://localhost:8080 OUT=data/eval-utr50 DATAGEN_ARGS="--utr-missing-rate 0.5" bash scripts/eval_smoke.sh
+```
+
+To keep a benchmark database intact, point a second API at its own database, e.g. `createdb ledgerloop_eval` and run the API with `DATABASE_URL=…/ledgerloop_eval BIND_ADDR=127.0.0.1:8081`.
+
 **Add a migration:** `cd services/recon-engine && sqlx migrate add <name>`. The new file is picked up on the next build (`build.rs`) and applied at the next startup.
 
 ## 11. Testing strategy
@@ -586,7 +616,11 @@ curl "http://localhost:8080/imports/1?limit=500"   # counts + rejected rows
   - byte-identical output for the same seed;
   - exact anomaly counts and a matching ground truth;
   - malformed lines that match `malformed.csv`.
-- **Counts (2026-12-07):** 32 Rust tests, 51 Python tests.
+- **Matcher (Rust, no database):** unit tests per exception kind and per matching pass, two proptests (`tests/matcher_props.rs`) and a fixture test reproducing `ground_truth.csv` exactly (`tests/matcher_fixtures.rs`). See §7.2.
+- **Runs API (Rust):** `tests/recon_runs.rs` imports the fixtures through the router, runs a reconciliation and checks the counts per kind, stable exception keys across runs, paging, `as_of` and the error statuses.
+- **Eval (Python):** `tools/eval/tests` checks the scoring rules (TP/FP/FN, wrong kind, duplicate exceptions, n/a cases).
+- **End-to-end accuracy in CI:** the `eval` job builds the API, runs `scripts/eval_smoke.sh` against a fresh Postgres and puts the precision/recall table in the job summary. It fails on errors, not on scores (no threshold yet).
+- **Counts (2026-12-07):** 61 Rust tests, 60 Python tests.
 - **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), two jobs:
   - *rust:* Postgres 16 service container; `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
   - *python:* `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
@@ -693,6 +727,23 @@ Batch-level rates are higher because there is only one batch per day: 30 days gi
 
 **Measurement note:** the server's `elapsed_ms` (measured inside the container) was 1–2% *larger* than curl's end-to-end time on the Windows host, for example 4,866 ms against 4.794 s. That's impossible if both clocks run at the same rate, so the VM's clock and the host's clock seem to disagree slightly; the exact cause hasn't been checked. The curl times are used as the primary numbers.
 
+**Reconciliation (week 2)**, same machine and date:
+
+| Metric | Value | Dataset | Command |
+|---|---|---|---|
+| Accuracy, small | **96 / 96** anomalies found, 0 false positives, ₹ exact 96 / 96; precision = recall = 100% for each of the 7 types | datagen 5,000 orders / 60 days, seed 11 (96 anomalies; 65 batches) | `bash scripts/eval_smoke.sh` |
+| Accuracy, half the UTRs missing | **96 / 96**, 0 false positives, ₹ exact 96 / 96. Batch matches: 38 by UTR, 23 by exact amount in window, 4 by tolerance (all 4 batch mismatches) | same, `--utr-missing-rate 0.5` | `DATAGEN_ARGS="--utr-missing-rate 0.5" bash scripts/eval_smoke.sh` |
+| Accuracy, 100k | **1,715 / 1,715**, 0 false positives, ₹ exact 1,715 / 1,715 (identical in all 6 runs) | bench-100k (seed 42; 3 batch_mismatch, 4 orphan credits) | `uv run recon-eval --truth data/bench-100k/ground_truth.csv --api http://localhost:8080 --run-id 6` |
+| Run time, 100k (end to end) | **6.31 s** median (3 runs: 6.99, 6.31, 6.30 s) | bench-100k already imported | `curl -X POST http://localhost:8080/recon-runs` (`%{time_total}`), release API in compose |
+| Run time split (server log) | load 219–239 ms, match 99–153 ms, **write 6,223–6,869 ms** | same 3 runs | `docker compose logs api` (`load_ms`, `match_ms`, `write_ms`) |
+| Cost of foreign keys on `order_settlement_matches` | inserting the 99,515 match rows: **8.01–8.11 s with the 3 FKs, 0.26–0.27 s without** (logged table, same unique indexes; 2 runs each, rolled back). EXPLAIN ANALYZE: each FK trigger 1.94–2.00 s for 99,515 calls | rows of run 6 | `INSERT … SELECT` in `psql` with `\timing` (see J-006) |
+
+**Reading these numbers honestly:**
+- 100% is what a correct matcher *should* score on this generator. The generator and the matcher share the contract rules, each entity has at most one anomaly, and there is one batch per day, so real ambiguity is rare. The scores show the stages are wired correctly and the ₹ amounts are right; they are not evidence of accuracy on real bank data.
+- The harder cases come in week 3: several settlements per bank credit (many-to-one), and a re-run including more batch mismatches.
+- Only 3 batch mismatches and 4 orphan credits exist at 100k, so those two rows are thin evidence. The half-UTR run is the better test of the fallback passes.
+- `elapsed_ms` again reads slightly above curl's time (J-004).
+
 **Baseline insert method:** batched `UNNEST` inserts (decision 9). Week 3 will profile this path (parse vs insert split) and compare it with `COPY`.
 
 ## 14. Design decisions
@@ -730,6 +781,11 @@ Batch-level rates are higher because there is only one batch per day: 30 days gi
 ## 16. Limitations and future work
 
 <!-- TODO: Honest limits (CSV only, synthetic data, single tenant…) and next steps (live gateway APIs, double-entry ledger, Tally export…). -->
+
+- **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
+- **Contract rates are constants** mirrored between `tools/datagen` and `recon/rules.rs`; a per-merchant contracts table would replace both.
+- **`duplicate_refund` trusts the orders export:** a genuine refund newer than the export looks like a duplicate.
+- **Stage 2 fallback is O(batches × bank rows)**; fine at one batch per day, needs an interval index if that grows.
 
 ## 17. Glossary
 

@@ -53,6 +53,60 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
+  eval:
+    # Week 2 DoD: generate a small synthetic dataset, import it through the API, run a
+    # reconciliation and print precision/recall per anomaly type (also in the job summary).
+    name: Eval (precision / recall)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ledgerloop
+          POSTGRES_PASSWORD: ledgerloop
+          POSTGRES_DB: ledgerloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ledgerloop -d ledgerloop"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgres://ledgerloop:ledgerloop@localhost:5432/ledgerloop
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/recon-engine
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: uv sync
+        run: uv sync --locked
+      - name: Build API
+        working-directory: services/recon-engine
+        run: cargo build --locked
+      - name: Reconcile and score
+        # `shell: bash` adds -o pipefail, so a failing script isn't hidden by `tee`.
+        shell: bash
+        run: |
+          BIND_ADDR=127.0.0.1:8080 RUST_LOG=info \
+            services/recon-engine/target/debug/recon-engine > api.log 2>&1 &
+          API=http://127.0.0.1:8080 bash scripts/eval_smoke.sh | tee eval-output.txt
+          {
+            echo "## Reconciliation accuracy"
+            echo
+            echo "Synthetic data: 5,000 orders over 60 days, seed 11 (\`scripts/eval_smoke.sh\`)."
+            echo
+            sed -n '/^| Anomaly type/,$p' eval-output.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: API log
+        if: failure()
+        run: cat api.log
+
   python:
     name: Python (ruff + pytest)
     runs-on: ubuntu-latest

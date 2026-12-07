@@ -23,6 +23,8 @@
 | [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | < 15 min |
 | [J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time) | 2026-12-07 | 1 | ingestion | Benchmark: server `elapsed_ms` 1–2% longer than curl's end-to-end time; clock mismatch suspected | open (cause unconfirmed) | < 15 min |
 | [J-005](#j-005-powershell-broke-git-commit-messages-twice) | 2026-12-07 | 0–1 | infra | PowerShell 5.1 split a quoted commit message and wrote a BOM into a commit subject | resolved | < 15 min |
+| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (fix awaits decision) | _to confirm_ |
+| [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | _to confirm_ |
 
 ## Session log
 
@@ -312,6 +314,95 @@ Commit messages always go through `git commit -F <file>`, with the file written 
 
 **Lesson / interview takeaway**
 On Windows, don't pass free text to a native command as an argument. Write it to a file, and check the bytes when the output looks wrong.
+
+### J-006: Foreign keys made writing a run's matches 30 times slower
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 2
+- **Component:** matcher (run storage)
+- **Severity:** major (performance)
+- **Time spent:** _to confirm with developer_
+
+**Context**
+First 100k reconciliation run (`POST /recon-runs` on bench-100k, release API in compose). The plan expected the matcher to dominate.
+
+**Problem**
+Runs took 6.30–6.99 s end to end. After adding per-phase timing to the run log (runs 4–6):
+
+```
+load_ms=239 match_ms=153 write_ms=6869 total_ms=7273
+load_ms=219 match_ms=110 write_ms=6226 total_ms=6560
+load_ms=226 match_ms=99  write_ms=6223 total_ms=6569
+```
+
+Loading 200k rows and matching them takes about 0.35 s; writing the results takes about 6.2 s. The write is almost all `order_settlement_matches` (99,515 rows; there are only 36 batch matches and 1,715 exceptions).
+
+**Investigation**
+1. Hypothesis: per-row foreign-key checks. `order_settlement_matches` has three FKs (`run_id`, `order_id`, `settlement_line_id`), so 99,515 rows means ~300k RI trigger calls.
+2. `EXPLAIN ANALYZE` of the same insert (in a rolled-back transaction):
+   ```
+   Trigger for constraint order_settlement_matches_run_id_fkey: time=1936.528 calls=99515
+   Trigger for constraint order_settlement_matches_order_id_fkey: time=1997.361 calls=99515
+   Trigger for constraint order_settlement_matches_settlement_line_id_fkey: time=1989.816 calls=99515
+   Execution Time: 8294.032 ms
+   ```
+3. First comparison into a **temp** table without FKs: 151 ms. Rejected as unfair: temp tables skip the WAL and use local buffers.
+4. Fair comparison: a regular (logged) table created with `LIKE … INCLUDING INDEXES` (same unique indexes, no FKs), versus the real table; 2 runs each, rolled back, `\timing` in psql:
+
+   | Insert of 99,515 rows | Run 1 | Run 2 |
+   |---|---|---|
+   | without FKs | 257.6 ms | 269.0 ms |
+   | with the 3 FKs | 8,111.9 ms | 8,013.1 ms |
+
+**Root cause**
+Each FK check is a trigger that looks up the referenced row with `SELECT … FOR KEY SHARE`, once per inserted row per constraint. At ~20 µs per check (≈ 2 s / 99,515 calls), three FKs cost ~6 s for 100k matches. The snapshot-per-run model (decision 13) writes one match row per order on every run, so this cost repeats on every run and grows linearly (≈ 60 s at 1M orders, if it scales linearly; not measured).
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Keep the FKs | The database guarantees every match points at real rows | ~6 s per 100k matches, on every run |
+| Drop the FKs on the per-run match tables (keep UNIQUE constraints) | ~30× faster insert (measured); ids come from the same snapshot the run read, and imported rows are never deleted | Integrity by construction, not enforced; `ON DELETE CASCADE` from runs must be done by the app |
+| Don't store per-order matches; store exceptions, batch matches and counts only | Removes ~99% of the write volume | Changes the snapshot model; "which line settled this order" must be recomputed by join |
+| Defer to week 3's profiling work | No change now | Week 3's 1M-order benchmark inherits it |
+
+**Resolution**
+_Open: awaiting the developer's choice._ Measured numbers recorded in DOCUMENTATION §13.
+
+**Verification**
+_To do after the fix:_ re-run the 3 timed 100k runs and compare `write_ms`.
+
+**Lesson / interview takeaway**
+Measure before guessing: the "expensive" matcher took 0.1 s; the cost was in writing the results, and specifically in referential-integrity checks. Correctness features have a price that only shows up at volume, so make the trade-off on purpose.
+
+**AI assistance**
+Claude Code added the phase timings, ran the EXPLAIN ANALYZE and both comparisons, threw out the unfair temp-table result, and listed the options.
+
+### J-007: finished_at recorded when the write started, not when it ended
+
+- **Date:** 2026-12-07
+- **Build-plan week:** 2
+- **Component:** API
+- **Severity:** minor
+- **Time spent:** _to confirm with developer_
+
+**Problem**
+In a 100k run summary, `started_at` and `finished_at` were 135 ms apart, but `elapsed_ms` was 6,711 and curl measured 6.45 s:
+```
+"started_at":"2026-12-07T13:23:40.199787Z","finished_at":"2026-12-07T13:23:40.334796Z","elapsed_ms":6711
+```
+
+**Root cause**
+`finished_at = now()` ran inside the write transaction. In Postgres, `now()` is the **start time of the current transaction**, so it recorded when the write began, not when the run finished. The 135 ms was really load-to-write-start.
+
+**Resolution**
+`finished_at = clock_timestamp()` (the actual time of the statement) in both the success and failure updates (`src/recon/store.rs`), with a comment explaining why.
+
+**Verification**
+Run 6 after the fix: `started_at` 13:26:00.528, `finished_at` 13:26:06.868 (6.34 s apart), consistent with `elapsed_ms` 6,566.
+
+**Lesson / interview takeaway**
+`now()` = `transaction_timestamp()` is stable within a transaction (useful for consistency, wrong for measuring durations). Use `clock_timestamp()` for "when did this actually happen".
 
 ---
 
