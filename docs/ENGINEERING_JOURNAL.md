@@ -24,7 +24,7 @@
 
 | Date | What got done | Blockers | Next step |
 |---|---|---|---|
-| | | | |
+| 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
 
 ---
 
@@ -135,6 +135,22 @@ WEEK REVIEW TEMPLATE
 - **Biggest problem this week:** link to J-xxx
 - **What I'd do differently:**
 -->
+
+### Week 0 review (2026-12-07)
+- **Planned:** repo and starter kit; `docker-compose.yml` with PostgreSQL 16; Rust service with `GET /health`; sqlx migrations; GitHub Actions running cargo fmt/clippy/test, ruff and pytest.
+- **Done:** everything planned, plus:
+  - `/health` also checks the database: 200, or 503 within the 3 s pool timeout;
+  - migrations run at API startup;
+  - a uv workspace with a placeholder `tools/datagen` package so pytest has a test to run.
+
+  DoD met:
+  - `docker compose up` starts Postgres and the API;
+  - `GET /health` returns `200 {"db":"ok","status":"ok"}`;
+  - CI run [47763558288](https://github.com/Rikacious/ledgerloop/actions/runs/47763558288) is green (Python 7 s, Rust 1 m 21 s).
+- **Slipped (and why):** nothing.
+- **Metrics snapshot:** none yet. The first measured number (import rows/sec) comes in Week 1.
+- **Biggest problem this week:** [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191), sqlx-cli refused to install on rustc 1.91. It led to moving to Rust 1.100.1 and sqlx 0.9.
+- **What I'd do differently:** _developer to fill in_
 
 ---
 
