@@ -1,0 +1,10 @@
+[project]
+name = "datagen"
+version = "0.1.0"
+description = "Synthetic orders, settlements and bank statements with injected anomalies and ground truth"
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
