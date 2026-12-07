@@ -38,7 +38,11 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("binding {}", config.bind_addr))?;
     tracing::info!(addr = %config.bind_addr, "recon-engine listening");
 
-    axum::serve(listener, app(AppState { pool }))
+    let state = AppState {
+        pool,
+        max_upload_bytes: config.max_upload_bytes,
+    };
+    axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("HTTP server error")?;

@@ -17,7 +17,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 async fn get_health(pool: PgPool) -> (StatusCode, Value) {
-    let response = app(AppState { pool })
+    let response = app(AppState::new(pool))
         .oneshot(Request::get("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();

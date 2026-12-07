@@ -4,11 +4,15 @@
 //! build the exact same app and call it in-process, without binding a port.
 
 pub mod config;
+pub mod error;
+pub mod importer;
 pub mod ingest;
 pub mod money;
 mod routes;
 
-use axum::{Router, routing::get};
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, post};
 use sqlx::PgPool;
 
 /// Shared state handed to every request handler. `PgPool` is an `Arc` inside,
@@ -16,10 +20,28 @@ use sqlx::PgPool;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    /// Upload limit for `POST /imports`, in bytes.
+    pub max_upload_bytes: usize,
+}
+
+impl AppState {
+    /// State with the default upload limit ([`config::DEFAULT_MAX_UPLOAD_MB`]).
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            max_upload_bytes: config::DEFAULT_MAX_UPLOAD_MB * 1024 * 1024,
+        }
+    }
 }
 
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(routes::health::health))
+        .route(
+            "/imports",
+            // Only uploads get the large limit; every other route keeps axum's 2 MB default.
+            post(routes::imports::create).layer(DefaultBodyLimit::max(state.max_upload_bytes)),
+        )
+        .route("/imports/{id}", get(routes::imports::get))
         .with_state(state)
 }

@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
 csv = "1.4.0"
 dotenvy = "0.15"

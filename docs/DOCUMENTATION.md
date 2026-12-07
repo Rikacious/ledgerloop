@@ -59,6 +59,10 @@ Week 0 (infrastructure only; no business features yet):
 Week 1:
 
 - Synthetic data generator (`tools/datagen`): orders, gateway settlement report and bank statement in realistic Indian formats. It injects 7 anomaly types at configurable rates, writes `ground_truth.csv` and adds malformed rows listed in `malformed.csv`. Seeded and reproducible ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
+- Idempotent import (`POST /imports`, `GET /imports/{id}`):
+  - an exact re-upload creates nothing (file SHA-256);
+  - overlapping files are deduplicated by natural key;
+  - malformed rows are reported with line, raw text and reason, and never stop the import ([§7.1](#71-ingestion)).
 
 ## 4. Architecture
 
@@ -184,7 +188,6 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 
 ### 7.1 Ingestion
 
-<!-- TODO (step 5): the import endpoint flow, idempotency in practice, and how rejected rows are stored and reported. -->
 
 Code: `services/recon-engine/src/ingest/` (`orders.rs`, `settlements.rs`, `bank.rs`, the shared driver in `mod.rs`) and `src/money.rs`. All files are synthetic, in realistic Indian layouts (decision 6).
 
@@ -235,7 +238,32 @@ The settlement check is only for **internal consistency**. Whether the fee itsel
 
 **Rejected-row report:** each `RowError` holds the 1-based line number (line 1 is the header), the raw line text and a reason that names the column, e.g. `amount: amount "433.005" has more than 2 decimal places`.
 
-**Cross-check with the generator** (`tests/parse_fixtures.rs`): on a committed fixture set (`tests/fixtures/small`, 600 orders, 3% malformed), the parsers reject exactly the lines listed in `malformed.csv` (18 orders, 18 settlements, 2 bank) and accept every other row.
+**Import flow** (`src/importer.rs`; no HTTP code, so a week 3 background job can call it directly):
+
+```
+SHA-256(file) → already imported? → return the original import (duplicate_file: true); nothing parsed or written
+             → parse on a blocking thread (spawn_blocking: CPU work stays off the async workers)
+             → BEGIN
+                 INSERT INTO imports … ON CONFLICT (kind, file_sha256) DO NOTHING RETURNING id
+                   (no id → a concurrent upload of the same file won: roll back, return that import)
+                 INSERT … SELECT FROM UNNEST($1::text[], …) ON CONFLICT (<natural key>) DO NOTHING
+                   in batches of 5,000 rows; rows_affected = inserted
+                 INSERT the row errors (same UNNEST batching)
+                 UPDATE imports SET counts, elapsed_ms
+               COMMIT
+```
+
+- **Parsing happens before the transaction opens**, so the transaction only holds locks while writing.
+- **One transaction per file:** a failure (e.g. the database restarting mid-import) leaves no partial import behind. Retrying is safe, because nothing was claimed.
+- **Counts:** `rows_total = inserted + duplicate + rejected`, enforced by the `imports_counts_add_up` constraint. `rows_duplicate` counts valid rows already stored under their natural key, e.g. from an overlapping export.
+- **Each `UNNEST` batch binds one array per column**, so a 5,000-row INSERT has about 10 parameters (Postgres allows at most 65,535 per statement).
+- **Explicit `ON CONFLICT (<key>)` targets:** only the natural key is treated as a duplicate. Any other constraint violation still raises an error instead of being silently dropped.
+- **Static SQL only:** sqlx 0.9 accepts only `&'static str` SQL, so queries can't be built from runtime strings. The shared column list is spliced in with `concat!`.
+- **Rows containing a NUL byte are rejected:** Postgres `text` can't store NUL, so one such row would otherwise fail the whole import.
+
+**Rejected rows** are stored in `import_errors` (line, raw text, reason). The import response includes the first 100; `GET /imports/{id}?limit=N` returns more.
+
+**Cross-check with the generator** (`tests/parse_fixtures.rs`): on a committed fixture set (`tests/fixtures/small`, 600 orders, 3% malformed), the parsers reject exactly the lines listed in `malformed.csv` (18 orders, 18 settlements, 2 bank) and accept every other row. End to end (`tests/imports.rs`), the same fixtures go through `POST /imports`, and the reported line numbers match `malformed.csv` too.
 
 ### 7.2 Matching engine
 
@@ -300,6 +328,8 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 | Service | Method | Path | Purpose | Request | Response |
 |---|---|---|---|---|---|
 | recon | GET | `/health` | Liveness plus database reachability | none | `200` or `503`, JSON (below) |
+| recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
+| recon | GET | `/imports/{id}` | Import counts and rejected rows | `?limit=N` row errors (default 100, max 10,000) | `200` import summary, `404` |
 
 **`GET /health`** runs `SELECT 1` on the connection pool.
 
@@ -310,6 +340,28 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 
 When the database is down, the 503 arrives after the pool's `acquire_timeout` (3 s). Measured: 2.93 s with the `db` container stopped.
 
+**`POST /imports`**
+
+```sh
+curl -F kind=orders -F file=@data/bench-100k/orders.csv http://localhost:8080/imports
+curl -F kind=bank -F account_ref=ACC-0001 -F file=@data/bench-100k/bank.csv http://localhost:8080/imports
+```
+
+Response (`201 Created`; uploading the same bytes again returns `200 OK` with `"duplicate_file": true` and `"rows_inserted": 0`):
+
+<!-- TODO (step 6): paste a real response captured from the running API. -->
+Fields: `id, kind, file_name, account_ref, duplicate_file, rows_total, rows_inserted, rows_duplicate, rows_rejected, elapsed_ms, created_at, errors[{line_no, raw_line, reason}], errors_truncated`.
+
+| Status | When |
+|---|---|
+| 201 | New import stored (some rows may be rejected or duplicate; see the counts) |
+| 200 | Same file (same SHA-256 for this kind) imported before; the original import is returned |
+| 400 | Missing `kind` or `file` field |
+| 413 | Upload larger than `MAX_UPLOAD_MB` |
+| 422 | Unknown kind; wrong header for the kind; empty file; `account_ref` missing for bank or given for another kind |
+
+**`GET /imports/{id}`** returns the same summary, with `duplicate_file: false` and up to `limit` row errors in line order.
+
 ## 9. Configuration
 
 <!-- Every environment variable. Never put real secrets here. Template: `.env.example`. -->
@@ -319,6 +371,7 @@ When the database is down, the 503 arrives after the pool's `acquire_timeout` (3
 | `DATABASE_URL` | recon-engine | none (required) | Postgres connection string. In compose: `postgres://ledgerloop:ledgerloop@db:5432/ledgerloop` (local dev credentials only). Also used by `cargo test` for `#[sqlx::test]`. |
 | `BIND_ADDR` | recon-engine | `0.0.0.0:8080` | Address the HTTP server listens on. |
 | `RUST_LOG` | recon-engine | `info` | `tracing` filter, e.g. `info,recon_engine=debug`. |
+| `MAX_UPLOAD_MB` | recon-engine | `200` | Largest file `POST /imports` accepts (1M orders is about 90 MB). Applies only to that route; others keep axum's 2 MB default. |
 
 A `.env` file is loaded if present (via `dotenvy`); variables already set in the environment take priority.
 

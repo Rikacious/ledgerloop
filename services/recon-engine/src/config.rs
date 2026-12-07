@@ -5,6 +5,8 @@
 use std::net::SocketAddr;
 
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
+/// Default upload limit. 1M orders is about 90 MB of CSV; axum's own default is only 2 MB.
+pub const DEFAULT_MAX_UPLOAD_MB: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -19,6 +21,7 @@ pub enum ConfigError {
 pub struct Config {
     pub database_url: String,
     pub bind_addr: SocketAddr,
+    pub max_upload_bytes: usize,
 }
 
 impl Config {
@@ -32,9 +35,23 @@ impl Config {
             value: bind_raw.clone(),
         })?;
 
+        let max_upload_mb = match std::env::var("MAX_UPLOAD_MB") {
+            Err(_) => DEFAULT_MAX_UPLOAD_MB,
+            Ok(raw) => {
+                raw.parse::<usize>()
+                    .ok()
+                    .filter(|&mb| mb > 0)
+                    .ok_or(ConfigError::Invalid {
+                        name: "MAX_UPLOAD_MB",
+                        value: raw,
+                    })?
+            }
+        };
+
         Ok(Self {
             database_url,
             bind_addr,
+            max_upload_bytes: max_upload_mb * 1024 * 1024,
         })
     }
 }

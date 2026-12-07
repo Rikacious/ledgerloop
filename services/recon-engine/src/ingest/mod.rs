@@ -137,14 +137,18 @@ pub(crate) fn parse_csv<T>(
             Ok(true) => {
                 let pos = record.position().unwrap_or(&position);
                 let line_no = u32::try_from(pos.line()).unwrap_or(u32::MAX);
-                let result = if record.len() == header.len() {
-                    parse_row(&Fields::new(&record, header))
-                } else {
+                let result = if record.len() != header.len() {
                     Err(format!(
                         "expected {} columns, found {}",
                         header.len(),
                         record.len()
                     ))
+                } else if record.iter().any(|field| field.contains('\0')) {
+                    // Postgres text cannot store NUL; without this check one such row
+                    // would fail the whole import at insert time.
+                    Err("row contains a NUL byte".to_owned())
+                } else {
+                    parse_row(&Fields::new(&record, header))
                 };
                 match result {
                     Ok(row) => parsed.rows.push(row),
@@ -169,8 +173,9 @@ pub(crate) fn parse_csv<T>(
     Ok(parsed)
 }
 
-/// The text of the line starting at `byte` (lossy for invalid UTF-8). Our formats have no
-/// quoted multi-line fields, so a record is exactly one line.
+/// The text of the line starting at `byte` (lossy for invalid UTF-8, NUL bytes replaced so
+/// it can be stored). Our formats have no quoted multi-line fields, so a record is exactly
+/// one line.
 fn raw_line(bytes: &[u8], byte: u64) -> String {
     let start = usize::try_from(byte)
         .unwrap_or(bytes.len())
@@ -179,5 +184,5 @@ fn raw_line(bytes: &[u8], byte: u64) -> String {
     let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
     String::from_utf8_lossy(&rest[..end])
         .trim_end_matches('\r')
-        .to_owned()
+        .replace('\0', "\u{fffd}")
 }
