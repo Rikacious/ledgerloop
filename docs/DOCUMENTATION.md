@@ -2,7 +2,7 @@
 
 > **Report 2 of 2.** Describes the system **as built**. Plans are in `BUILD_PLAN.md`; problems and fixes are in `ENGINEERING_JOURNAL.md`.
 >
-> **Version:** 0.1 · **Last updated:** YYYY-MM-DD
+> **Version:** 0.1 · **Last updated:** 2026-12-07
 
 <!-- HOW TO MAINTAIN THIS FILE
 - Update a section in the same change that alters the behaviour it describes.
@@ -59,17 +59,19 @@
 
 ## 5. Tech stack and why
 
-<!-- TODO: Fill as choices are made. -->
+<!-- TODO: Fill the remaining rows as choices are made. -->
 
 | Layer | Choice | Why this over alternatives |
 |---|---|---|
-| Recon service | | |
-| Database | | |
+| Recon service | Rust (stable, currently 1.100) + axum 0.8 + tokio | Predictable performance and memory for the 1M-order matcher; the type system makes money and state bugs harder to write. axum is the tokio-native, tower-based default for Rust web services. |
+| Database access | sqlx 0.9 (Postgres, rustls) | Plain SQL with optional compile-time checking, built-in migrations and `#[sqlx::test]`. An ORM (Diesel, SeaORM) would hide the SQL that matching depends on. |
+| Database | PostgreSQL 16 (Docker) | `COPY` for bulk load, `FOR UPDATE SKIP LOCKED` for the job queue, transactional DDL for migrations. |
 | Background jobs | | |
 | Extractor service | | |
 | LLM provider | | |
 | Dashboard | | |
-| CI | | |
+| Python tooling | uv workspace (one `uv.lock`), ruff, pytest | One fast tool for environments, locking and running; one lockfile for all Python packages. |
+| CI | GitHub Actions | Built into the GitHub repo; runs Postgres as a service container for integration tests. |
 
 ## 6. Data model
 
@@ -129,27 +131,80 @@
 
 ## 8. API reference
 
-<!-- TODO: One row per implemented endpoint. Add request/response examples below the table for the important ones. -->
+<!-- TODO: Add a row per endpoint as it is implemented. -->
 
 | Service | Method | Path | Purpose | Request | Response |
 |---|---|---|---|---|---|
-| | | | | | |
+| recon | GET | `/health` | Liveness plus database reachability | none | `200` or `503`, JSON (below) |
+
+**`GET /health`** runs `SELECT 1` on the connection pool.
+
+```
+200 OK                     {"status":"ok","db":"ok"}
+503 Service Unavailable    {"status":"degraded","db":"unreachable"}
+```
+
+When the database is down, the 503 arrives after the pool's `acquire_timeout` (3 s). Measured: 2.93 s with the `db` container stopped.
 
 ## 9. Configuration
 
-<!-- TODO: Every environment variable. Never put real secrets here. -->
+<!-- Every environment variable. Never put real secrets here. Template: `.env.example`. -->
 
 | Variable | Service | Default | Description |
 |---|---|---|---|
-| | | | |
+| `DATABASE_URL` | recon-engine | none (required) | Postgres connection string. In compose: `postgres://ledgerloop:ledgerloop@db:5432/ledgerloop` (local dev credentials only). Also used by `cargo test` for `#[sqlx::test]`. |
+| `BIND_ADDR` | recon-engine | `0.0.0.0:8080` | Address the HTTP server listens on. |
+| `RUST_LOG` | recon-engine | `info` | `tracing` filter, e.g. `info,recon_engine=debug`. |
+
+A `.env` file is loaded if present (via `dotenvy`); variables already set in the environment take priority.
 
 ## 10. Setup and running
 
-<!-- TODO: Prerequisites, clone, `.env` from `.env.example`, `docker compose up`, run migrations, generate data, import, run a reconciliation, open the dashboard. Copy-pasteable commands. -->
+<!-- TODO: generate data, import, run a reconciliation, open the dashboard (weeks 1–5). -->
+
+**Prerequisites**
+
+| Tool | Version used | Install (Windows) |
+|---|---|---|
+| Docker Desktop (Compose v2) | 29.5 | docker.com |
+| Rust (rustfmt, clippy) | ≥ 1.94 (sqlx 0.9 minimum); developed on 1.100.1 | `rustup update stable` |
+| sqlx-cli | 0.9.1 | `cargo install sqlx-cli --no-default-features --features rustls,postgres` |
+| uv | 0.13 | `winget install astral-sh.uv` |
+| Python | 3.11 | managed by uv (`.python-version`) |
+
+**Run the stack**
+
+```sh
+cp .env.example .env              # only needed to run the API or tests outside Docker
+docker compose up --build -d      # Postgres 16 + API; migrations run at API startup
+curl -i http://localhost:8080/health
+```
+
+**Run the checks** (these are the same ones CI runs)
+
+```sh
+docker compose up -d db           # tests need Postgres
+cd services/recon-engine
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                        # needs DATABASE_URL (from .env)
+
+cd ../..
+uv sync
+uv run ruff check . && uv run ruff format --check . && uv run pytest
+```
+
+**Add a migration:** `cd services/recon-engine && sqlx migrate add <name>`. The new file is picked up on the next build (`build.rs`) and applied at the next startup.
 
 ## 11. Testing strategy
 
-<!-- TODO: Unit tests, property-based tests (e.g. matcher invariants), integration tests against Postgres, the eval suite against ground truth, what runs in CI. -->
+<!-- TODO: unit tests, property-based tests (matcher invariants), eval suite against ground truth, as they are added. -->
+
+- **Integration tests (Rust):** `services/recon-engine/tests/`. The router is called in-process with `tower::ServiceExt::oneshot`, so no port is bound. `#[sqlx::test]` creates a throwaway database per test on the server named by `DATABASE_URL` and applies `migrations/` to it.
+- **Python:** pytest across the uv workspace (`tools/`, `services/`), with importlib import mode.
+- **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), two jobs:
+  - *rust:* Postgres 16 service container; `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
+  - *python:* `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
 
 ## 12. Evaluation methodology
 
@@ -176,6 +231,10 @@
 | # | Decision | Alternatives considered | Why | Date |
 |---|---|---|---|---|
 | 1 | Money stored as integer paise | f64, decimal type | Exact arithmetic; matches how gateways round | |
+| 2 | Migrations embedded (`sqlx::migrate!`) and applied at API startup | Separate `sqlx migrate run` step (manual or a one-shot compose service) | `docker compose up` alone gives a ready schema, with no extra demo or CI step. sqlx holds a Postgres advisory lock while migrating, so concurrent starts are safe. sqlx-cli is still used to create migration files. | 2026-12-07 |
+| 3 | `/health` checks the database (`SELECT 1`), returning 503 if it fails | Liveness only (always 200) | Proves the API↔Postgres wiring works; a process that is up but can't reach its database is not healthy. Response time is bounded by the 3 s pool acquire timeout. | 2026-12-07 |
+| 4 | uv workspace for all Python code | venv + pip with requirements files | One lockfile, fast installs, one tool for env, lock and run. Costs one extra install. | 2026-12-07 |
+| 5 | sqlx 0.9 on the latest stable Rust, toolchain not pinned | Pin rustc 1.91 with `rust-toolchain.toml` and stay on sqlx 0.8 | Start on the current sqlx major instead of migrating later. sqlx-cli 0.9.1 refused to install on rustc 1.91 (needs ≥ 1.94), so the toolchain was updated. Trade-off: CI's `stable` can be newer than the local toolchain, so new clippy lints may appear in CI first; fix is `rustup update`. See J-001. | 2026-12-07 |
 
 ## 15. Security and privacy
 

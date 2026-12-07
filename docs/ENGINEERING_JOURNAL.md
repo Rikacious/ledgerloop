@@ -18,7 +18,7 @@
 
 | ID | Date | Week | Component | Problem (one line) | Status | Time spent |
 |---|---|---|---|---|---|---|
-| | | | | | | |
+| [J-001](#j-001-sqlx-cli-refused-to-install-on-rustc-191) | 2026-12-07 | 0 | infra | sqlx-cli 0.9.1 refused to install on rustc 1.91; forced a Rust/sqlx version decision | resolved | _to confirm_ |
 
 ## Session log
 
@@ -73,48 +73,53 @@ What Claude Code suggested, and what I decided.
 ----------------------------------------------------------------------
 -->
 
-<!-- ====== EXAMPLE ENTRY: shows the expected depth. DELETE before the first real entry. ====== -->
+### J-001: sqlx-cli refused to install on rustc 1.91
 
-### J-000 (EXAMPLE, delete): False mismatches from floating-point money
-
-- **Date:** YYYY-MM-DD
-- **Build-plan week:** 2
-- **Component:** fee-check
-- **Severity:** major
-- **Time spent:** [h]
+- **Date:** 2026-12-07
+- **Build-plan week:** 0
+- **Component:** infra
+- **Severity:** minor
+- **Time spent:** _to confirm with developer_
 
 **Context**
-Running the first fee check over a full month of synthetic settlements.
+Installing the Week 0 prerequisites. The crate was written against sqlx 0.8, and sqlx-cli was being installed with `cargo install sqlx-cli --no-default-features --features rustls,postgres`. The local toolchain was rustc 1.91.0.
 
 **Problem**
-About [n] settlements were flagged as "excess fee" although the generator had injected none of them. Every flagged delta was ₹0.01–₹0.03.
+Without a version pin, `cargo install` picked the newest sqlx-cli, which rejected the toolchain:
+
+```
+error: cannot install package `sqlx-cli 0.9.1`, it requires rustc 1.94.0 or newer, while the currently active rustc version is 1.91.0
+`sqlx-cli 0.9.0-alpha.1` supports rustc 1.86.0
+```
 
 **Investigation**
-1. Suspected the tolerance was too tight; widening it hid the errors but would also hide real small overcharges (dead end).
-2. Compared per-row fees: the generator computed fees in `f64` rupees, while the gateway file rounded each fee to paise.
-3. Summing 10k `f64` values drifted from the paise-rounded total.
+1. sqlx 0.9 had been released, with `rust-version = 1.94.0`; `cargo info sqlx@0.9` confirmed it. The planned crate (sqlx 0.8) and the CLI that installs by default (0.9) were on different majors.
+2. A second, hidden problem: CI uses `dtolnay/rust-toolchain@stable`, which was already 1.100. Even with matching sqlx versions, local clippy (1.91) and CI clippy (1.100) would disagree on lints, and `-D warnings` would make CI fail on code that passes locally.
+3. Checked that sqlx 0.9 kept the 0.8 feature names (`runtime-tokio`, `tls-rustls`, `postgres`, `macros`, `migrate`). Only the version number in `Cargo.toml` had to change.
 
 **Root cause**
-Money was held as binary floating point, and rounding happened at a different step from the gateway's.
+The local toolchain was a year behind stable, and `cargo install` resolves to the newest release, whose MSRV was higher than the installed rustc.
 
 **Options considered**
 
 | Option | Pros | Cons |
 |---|---|---|
-| Widen tolerance | One-line change | Hides real overcharges |
-| `rust_decimal` | Exact decimal maths | Extra dependency; slower in hot loops |
-| `i64` paise + explicit per-transaction rounding | Exact, fast, matches the gateway | Have to convert at the I/O boundary |
+| Pin rustc 1.91 (`rust-toolchain.toml`), stay on sqlx 0.8, install sqlx-cli 0.8.x | Reproducible; local and CI identical; sqlx 0.8 is well documented | Starts on an older major that needs a migration later |
+| `rustup update stable`, move to sqlx 0.9, no pin | Current versions; nothing to migrate later | sqlx 0.9 has fewer examples; CI `stable` can drift ahead of local again |
+| Update Rust and pin it, keep sqlx 0.8 | Reproducible and current compiler | Still on the older sqlx major |
 
 **Resolution**
-Switched every money field to `i64` paise (`BIGINT` in Postgres). Fees are now rounded once per transaction (half-up), the same way the gateway does it. Commit `[hash]`.
+The developer chose option 2. Ran `rustup update stable` (1.91.0 → 1.100.1), bumped `sqlx` to `0.9` and `rust-version` to `1.94` in `services/recon-engine/Cargo.toml`, and installed sqlx-cli 0.9.1. The Dockerfile build image is `rust:1.100-bookworm`, to match. Decision recorded as #5 in DOCUMENTATION.md §14. Commit `fe8d117`.
 
 **Verification**
-False "excess fee" exceptions: [before] → 0. Recall on injected fee overcharges was unchanged at [x]%.
+- `cargo install sqlx-cli …`: exit 101 → exit 0 (`sqlx-cli 0.9.1`).
+- With sqlx 0.9: `cargo build --all-targets`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean, and `cargo test` passes 2/2.
 
 **Lesson / interview takeaway**
-Money is never a float. Decide where rounding happens and copy the counterparty's rule; otherwise reconciliation reports noise instead of real losses.
+A toolchain is a dependency too: an out-of-date compiler shows up first as an install error, and later as "passes locally, fails in CI" lint differences. Decide on purpose whether to pin it, and write down the trade-off.
 
-<!-- ====== END OF EXAMPLE ====== -->
+**AI assistance**
+Claude Code found the version mismatch and the hidden local-vs-CI clippy drift, and laid out the three options. The developer chose to move to current versions without a pin.
 
 ---
 

@@ -25,4 +25,17 @@ Small businesses and online sellers get paid through UPI, payment gateways and m
 
 ## Quick start
 
-<!-- TODO: fill in once Week 0 is done -->
+Requires Docker Desktop. Development also needs Rust ≥ 1.94, sqlx-cli and uv; see [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
+
+```sh
+docker compose up --build -d          # Postgres 16 + recon-engine API (migrations run on startup)
+curl http://localhost:8080/health     # {"db":"ok","status":"ok"}
+```
+
+Run the tests:
+
+```sh
+cp .env.example .env
+cd services/recon-engine && cargo test     # needs the db container running
+cd ../.. && uv sync && uv run pytest
+```
