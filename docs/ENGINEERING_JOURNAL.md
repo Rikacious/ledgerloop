@@ -26,10 +26,10 @@
 | [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | resolved (week 3, decision 23) | > 1 h |
 | [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | > 1 h |
 | [J-008](#j-008-recon-eval-crashed-printing--on-windows) | 2026-12-07 | 2 | eval | `recon-eval` crashed printing "₹" on a Windows console (cp1252) | resolved | ~15–30 min |
-| [J-009](#j-009-copy-made-imports-only-2-5-faster-the-time-was-in-an-fk-check-and-a-collation-aware-index) | 2026-12-08 | 3 | ingestion | COPY instead of UNNEST saved only 2–5%: ~95% of import time is an FK trigger and a collation-aware unique index | resolved (decisions 24–25; see J-011) | _to confirm_ |
-| [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass) | 2026-12-08 | 3 | matcher | Sweep-heavy eval: 2 of 18 batch mismatches reported as missing payout + orphan; a sweep member made pass C ambiguous | resolved | _to confirm_ |
-| [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost) | 2026-12-08 | 3 | ingestion | `COLLATE "C"` gave no end-to-end gain; `ON CONFLICT`'s per-row speculative insertion and the FK triggers were the cost | resolved (decision 25) | _to confirm_ |
-| [J-012](#j-012-a-dropped-foreign-key-also-dropped-the-cascade-the-bench-reset-relied-on) | 2026-12-08 | 3 | matcher | After dropping the FKs, the benchmark's `TRUNCATE … CASCADE` left old match rows; the next run 1 hit a duplicate key | resolved | _to confirm_ |
+| [J-009](#j-009-copy-made-imports-only-2-5-faster-the-time-was-in-an-fk-check-and-a-collation-aware-index) | 2026-12-08 | 3 | ingestion | COPY instead of UNNEST saved only 2–5%: ~95% of import time is an FK trigger and a collation-aware unique index | resolved (decisions 24–25; see J-011) | < 15 min |
+| [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass) | 2026-12-08 | 3 | matcher | Sweep-heavy eval: 2 of 18 batch mismatches reported as missing payout + orphan; a sweep member made pass C ambiguous | resolved | > 1 h |
+| [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost) | 2026-12-08 | 3 | ingestion | `COLLATE "C"` gave no end-to-end gain; `ON CONFLICT`'s per-row speculative insertion and the FK triggers were the cost | resolved (decision 25) | > 1 h |
+| [J-012](#j-012-a-dropped-foreign-key-also-dropped-the-cascade-the-bench-reset-relied-on) | 2026-12-08 | 3 | matcher | After dropping the FKs, the benchmark's `TRUNCATE … CASCADE` left old match rows; the next run 1 hit a duplicate key | resolved | > 1 h |
 
 ## Session log
 
@@ -456,7 +456,7 @@ A test that captures output doesn't test the terminal: any non-ASCII output need
 - **Build-plan week:** 3
 - **Component:** ingestion (`importer.rs`), schema
 - **Severity:** major (performance)
-- **Time spent:** _to confirm with the developer_
+- **Time spent:** < 15 min
 
 **Context**
 Week 3 step 5 replaced the batched `UNNEST` inserts (decision 9) with `COPY` into a temp staging table followed by `INSERT … SELECT … ON CONFLICT DO NOTHING` (decision 21). The expectation was a clear speed-up for the 100k import.
@@ -518,7 +518,7 @@ Profile before optimising. The change that "obviously" mattered (the wire protoc
 - **Build-plan week:** 3
 - **Component:** matcher
 - **Severity:** major (correctness: wrong exception kinds and wrong ₹ at stake)
-- **Time spent:** _to confirm with the developer_
+- **Time spent:** > 1 h
 
 **Context**
 Week 3 step 6, the accuracy re-run. The planned scenarios (defaults; `--cycles-per-day 3 --sweep-rate 0.2`) scored 100%. A harder one was added on purpose: more no-UTR rows and many more sweeps (`--cycles-per-day 3 --utr-missing-rate 0.3 --sweep-rate 0.5`; 5,000 orders / 60 days, seed 11; 189 batches, 28 sweeps).
@@ -573,7 +573,7 @@ Claude Code found the two competing candidates from the CSVs and proposed the th
 - **Build-plan week:** 3
 - **Component:** ingestion (`importer.rs`), schema
 - **Severity:** major (performance)
-- **Time spent:** _to confirm with the developer_
+- **Time spent:** > 1 h
 
 **Context**
 The week 3 checkpoint applied J-009's preferred fix: `COLLATE "C"` on the natural-key columns (decision 24), with the `import_id` FK kept. J-009 had measured the unique index at 3,184 ms with `en_US.utf8` against 637 ms with `"C"` per 100k rows, so a gain of about 2.5 s was expected.
@@ -636,7 +636,7 @@ Claude Code ran the clause-by-clause comparison, the buffer-cache test and the s
 - **Build-plan week:** 3
 - **Component:** matcher (run storage), scripts
 - **Severity:** minor (test tooling; production never deletes runs)
-- **Time spent:** _to confirm with the developer_
+- **Time spent:** > 1 h
 
 **Context**
 First 1M benchmark after decision 23 removed every FK from `order_settlement_matches`. The benchmark resets the database with `TRUNCATE imports, …, recon_runs, jobs, … RESTART IDENTITY CASCADE`.
