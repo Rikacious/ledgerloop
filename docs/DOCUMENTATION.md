@@ -72,6 +72,7 @@ Week 3:
 
 - Generator: several payout cycles per day (`--cycles-per-day`) and multi-batch "sweep" credits without a UTR (`--sweep-rate`), with `payouts.csv` as the answer key for which batches each bank row pays ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
 - Many-to-one matching (Stage 4): a bank credit without a UTR that pays several settlement batches is matched by day totals, then by an exact subset-sum that must have exactly one solution ([§7.3](#73-many-to-one-settlement-matching)).
+- Background jobs: `POST /reconciliations` queues a reconciliation that a worker process runs; `GET /jobs/{id}` reports its status and result. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold leases renewed by heartbeats, retry with exponential backoff, and recover runs left behind by a crashed worker ([§7.6](#76-background-jobs)).
 
 ## 4. Architecture
 
@@ -80,22 +81,23 @@ Week 3:
 - Data flow: file upload → import → match → exceptions → report; invoice → extract → validate → review → payable.
 -->
 
-As built (week 2):
+As built (week 3):
 
 ```mermaid
 flowchart LR
     G["tools/datagen<br/>(synthetic CSVs + ground truth)"] -->|"curl POST /imports"| API
-    C[Client] -->|HTTP :8080| API["recon-engine<br/>(Rust, axum)"]
+    C[Client] -->|HTTP :8080| API["recon-engine ROLE=api<br/>(Rust, axum)"]
     API -->|"import: parse, validate, UNNEST insert"| DB[(PostgreSQL 16)]
-    API -->|"POST /recon-runs: load snapshot → reconcile() → write matches + exceptions"| DB
+    API -->|"POST /reconciliations: INSERT INTO jobs"| DB
+    W["recon-engine ROLE=worker × 2<br/>(same image)"] -->|"claim: FOR UPDATE SKIP LOCKED;<br/>heartbeat; load snapshot → reconcile() → write"| DB
     API -.->|startup: sqlx::migrate!| DB
-    E["tools/eval<br/>(recon-eval)"] -->|"GET /recon-runs/{id}/exceptions"| API
+    E["tools/eval<br/>(recon-eval)"] -->|"GET /jobs/{id}, GET /recon-runs/{id}/exceptions"| API
     G -.->|ground_truth.csv| E
 ```
 
 - **recon-engine** (Rust) has two flows.
   - **Import** (§7.1) parses and validates the three file types, and stores them idempotently.
-  - **A reconciliation run** reads one consistent snapshot of the stored rows, runs the pure matcher (§7.2) on a blocking thread, and writes that run's matches and exceptions.
+  - **A reconciliation run** reads one consistent snapshot of the stored rows, runs the pure matcher (§7.2, §7.3) on a blocking thread, and writes that run's matches and exceptions. Runs are background jobs (§7.6): the API only queues them, and worker processes of the same binary (`ROLE=worker`) run them. `POST /recon-runs` still runs one synchronously, as a development shortcut.
 - **tools/datagen** produces realistic synthetic files plus the answer key.
 - **tools/eval** scores a run against that key (§12). CI runs this whole loop on every push.
 
@@ -244,6 +246,10 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 | `exceptions_run_key` | `exception_key` is unique within a run |
 | `exceptions_delta_paise_check` | `delta_paise ≥ 0` (the direction is in `detail`) |
 | `recon_runs_finished_when_done`, `recon_runs_error_only_when_failed` | `finished_at` is set exactly when the run is no longer running; only failed runs carry an error |
+| `jobs_lease_only_when_running` | a job has a lease exactly while it is `running` |
+| `jobs_result_only_when_succeeded`, `jobs_attempts_within_max` | only a succeeded job has a result; `attempts ≤ max_attempts` |
+
+**Jobs** (migration `20261208120000_jobs.sql`, §7.6): `jobs (id, kind, payload jsonb, status queued|running|succeeded|failed, attempts, max_attempts, run_after, lease_expires_at, locked_by, last_error, result jsonb, created_at, updated_at)`, indexed on `(status, run_after)` for the claim query. `recon_runs.job_id` (nullable FK) links a run to the job that produced it; it is null for `POST /recon-runs`.
 
 **Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so week 3 can carry a status or note from one run to the next. Deleting a run cascades to its results.
 
@@ -464,7 +470,56 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 
 ### 7.6 Background jobs
 
-<!-- TODO: Jobs table, how workers claim jobs (SELECT … FOR UPDATE SKIP LOCKED), leases and heartbeats, retries and backoff, what happens when a worker crashes. -->
+Code: `services/recon-engine/src/jobs/` (`queue.rs`, `worker.rs`), `main.rs`. Decision 19.
+
+**Why jobs.** A 100k-order run takes seconds, and a 1M run longer than an HTTP client should wait. `POST /reconciliations` therefore only inserts a row into `jobs` and returns `202 Accepted` with the job id. A worker process runs the reconciliation, and the client polls `GET /jobs/{id}`.
+
+**One binary, three roles.** `ROLE=api` serves HTTP, `ROLE=worker` runs the worker loop, and `ROLE=all` (the default, for local development and CI) does both in one process. Compose runs one `api` container and two `worker` containers from the same image. Each process applies the migrations at startup (sqlx takes an advisory lock, so that's safe). On SIGTERM, the HTTP server stops accepting requests and the worker stops claiming but finishes the job it is running. Measured: `docker compose stop worker` with idle workers returned in 995 ms.
+
+**Claiming.** One statement both selects and takes a job:
+
+```sql
+UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $worker,
+                lease_expires_at = clock_timestamp() + $lease
+WHERE id = (SELECT id FROM jobs
+            WHERE (status = 'queued' AND run_after <= clock_timestamp())
+               OR (status = 'running' AND lease_expires_at < clock_timestamp()
+                   AND attempts < max_attempts)
+            ORDER BY run_after, id
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1)
+RETURNING id, kind, payload, attempts, max_attempts;
+```
+
+`FOR UPDATE` locks the chosen row; `SKIP LOCKED` makes a second worker skip a row that another transaction has locked instead of waiting for it, so concurrent workers take different jobs and never block each other. Tested with 4 tasks racing for 40 jobs: every job claimed exactly once.
+
+**Leases and heartbeats.** A claim sets `lease_expires_at = now + 60 s`. While the handler runs, a background task renews the lease every 20 s, so a missed heartbeat or two doesn't lose the job. If the worker dies, its heartbeats stop, the lease expires, and the claim query's second branch lets another worker take the job over: a new attempt.
+
+**Fencing.** Every claim increments `attempts`, and `heartbeat`, `complete` and `fail` all include `WHERE attempts = <the attempt I claimed>`. A worker that was only paused (a long GC-style stall, a network partition) and comes back after losing its lease therefore can't overwrite the outcome of the attempt that replaced it: its updates match no row and it logs "lease lost". The same guard protects the run: the success update of `recon_runs` requires `status = 'running'`, so a run that the new attempt marked abandoned can't be committed as succeeded by the old worker.
+
+**Retries and backoff.** A handler error is a failed attempt. If attempts remain, the job goes back to `queued` with `run_after = now + delay`, where
+
+delay = min(5 s × 2^(attempt − 1), 5 min) × (1 ± 20% jitter)
+
+so the delays are 5 s, 10 s, 20 s, … up to 5 min. The jitter spreads retries when many jobs fail together (a database restart, say), so they don't all hit it again in the same second. After `max_attempts` (3) the job is `failed` with `last_error`. The jitter's random number comes from `std`'s randomly seeded hasher, which avoids a `rand` dependency for one number.
+
+**Crash recovery.**
+- *A worker dies mid-job, attempts left:* the lease expires, and another worker reclaims the job. Before starting a new run, the handler marks any run of this job still `running` as `failed` ("abandoned: the job's lease expired before the run finished"). Without this, that run would stay `running` forever.
+- *A worker dies on the last attempt:* the claim query won't take the job again (no attempts left), so each worker iteration first **reaps** such jobs: `status = 'failed'`, with "lease expired on the last attempt" in `last_error`.
+- *The database is unavailable:* the worker logs the error and tries again after the poll interval; the process doesn't exit.
+
+**What a job records.** `result = {"run_id", "elapsed_ms", "peak_rss_kb"}`. `peak_rss_kb` is the process's `VmHWM` (peak resident memory) from `/proc/self/status`. It is the peak since the worker *process* started, not for this job alone, and it is only available on Linux (the containers). First reading: a worker container reconciling the 100k dataset (release build; 2026-12-08; M1): `elapsed_ms` 8,206, `peak_rss_kb` 99,772 (about 97 MB).
+
+**Tests** (`tests/jobs.rs`, real Postgres):
+- concurrent claims never hand out a job twice;
+- an expired lease is reclaimed, and the old worker is fenced out (heartbeat, complete and fail all refused);
+- a failed attempt is not due before its backoff, and the last one ends `failed`;
+- a lost last attempt is reaped;
+- a worker iteration runs a queued reconciliation, linked through `recon_runs.job_id`;
+- a reclaimed job marks the crashed attempt's run as abandoned;
+- bad request bodies are a 422 and queue nothing.
+
+The backoff schedule is unit-tested with jitter off, and at both ends of the jitter range.
 
 ### 7.7 Invoice extractor
 
@@ -584,6 +639,28 @@ Since Week 3 the summary also has `subset_cap_exceeded` and `subset_ambiguous`: 
 curl "http://localhost:8080/recon-runs/1/exceptions?kind=excess_fee&limit=500"
 ```
 
+**`POST /reconciliations`** queues a reconciliation job and returns `202 Accepted`. The body is the same as for `POST /recon-runs` (none, `{}`, or `{"as_of": "YYYY-MM-DD"}`) and is validated before anything is queued (`422` otherwise). Poll **`GET /jobs/{id}`** for the outcome; `result.run_id` is the run to read.
+
+```sh
+curl -X POST http://localhost:8080/reconciliations        # {"job_id":1,"status":"queued"}
+curl http://localhost:8080/jobs/1
+```
+
+Real response, from compose with two workers on the 100k dataset (2026-12-08):
+
+```json
+{
+  "id": 1, "kind": "reconcile", "payload": {}, "status": "succeeded",
+  "attempts": 1, "max_attempts": 3,
+  "run_after": "2026-12-08T06:15:51.107777Z", "lease_expires_at": null,
+  "locked_by": "aa8f00b9548d-1", "last_error": null,
+  "result": { "elapsed_ms": 8206, "peak_rss_kb": 99772, "run_id": 10 },
+  "created_at": "2026-12-08T06:15:51.107777Z", "updated_at": "2026-12-08T06:15:59.367833Z"
+}
+```
+
+`status` is `queued` (waiting, possibly for a retry's backoff: see `run_after` and `last_error`), `running` (a worker holds a lease until `lease_expires_at`), `succeeded` or `failed`. `GET /recon-runs/{id}` shows the run's `job_id`.
+
 ## 9. Configuration
 
 <!-- Every environment variable. Never put real secrets here. Template: `.env.example`. -->
@@ -594,6 +671,12 @@ curl "http://localhost:8080/recon-runs/1/exceptions?kind=excess_fee&limit=500"
 | `BIND_ADDR` | recon-engine | `0.0.0.0:8080` | Address the HTTP server listens on. |
 | `RUST_LOG` | recon-engine | `info` | `tracing` filter, e.g. `info,recon_engine=debug`. |
 | `MAX_UPLOAD_MB` | recon-engine | `200` | Largest file `POST /imports` accepts (1M orders is about 90 MB). Applies only to that route; others keep axum's 2 MB default. |
+| `ROLE` | recon-engine | `all` | `api` (HTTP only), `worker` (job loop only) or `all` (both). Compose: one `api`, two `worker` (§7.6). |
+| `JOB_LEASE_SECS` | recon-engine | `60` | How long a claimed job is held without a heartbeat. |
+| `JOB_HEARTBEAT_SECS` | recon-engine | `20` | Lease renewal interval; at most half the lease (checked at startup). |
+| `JOB_MAX_ATTEMPTS` | recon-engine | `3` | Attempts a job queued by the API gets. |
+| `JOB_BACKOFF_BASE_SECS`, `JOB_BACKOFF_CAP_SECS` | recon-engine | `5`, `300` | Retry delay `base × 2^(attempt−1)`, capped; ±20% jitter. |
+| `JOB_POLL_MS` | recon-engine | `1000` | How long an idle worker sleeps before polling the queue again. |
 
 A `.env` file is loaded if present (via `dotenvy`); variables already set in the environment take priority.
 
@@ -615,9 +698,12 @@ A `.env` file is loaded if present (via `dotenvy`); variables already set in the
 
 ```sh
 cp .env.example .env              # only needed to run the API or tests outside Docker
-docker compose up --build -d      # Postgres 16 + API; migrations run at API startup
+docker compose up --build -d      # Postgres 16 + API + 2 workers; migrations run at startup
 curl -i http://localhost:8080/health
+docker compose logs -f worker     # see jobs being claimed
 ```
+
+Outside Docker, `cargo run` starts one process with `ROLE=all` (API and a worker).
 
 **Run the checks** (these are the same ones CI runs)
 
@@ -648,7 +734,9 @@ curl -F kind=bank -F account_ref=ACC-0001 -F file=@data/bench-100k/bank.csv http
 curl "http://localhost:8080/imports/1?limit=500"   # counts + rejected rows
 ```
 
-**Check reconciliation accuracy** (the same script CI runs). It needs the API running on an **empty** database, and it fails if the run sees other data:
+**Run a reconciliation:** `curl -X POST http://localhost:8080/reconciliations`, then `curl http://localhost:8080/jobs/<job_id>` until `status` is `succeeded`; its `result.run_id` is the run (§8).
+
+**Check reconciliation accuracy** (the same script CI runs). It queues the reconciliation as a job and waits for it, so it needs the API and at least one worker (`ROLE=all` is both) running on an **empty** database, and it fails if the run sees other data:
 
 ```sh
 API=http://localhost:8080 bash scripts/eval_smoke.sh                                  # 5,000 orders / 60 days, seed 11
@@ -676,6 +764,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
   - byte-identical output for the same seed;
   - exact anomaly counts and a matching ground truth;
   - malformed lines that match `malformed.csv`.
+- **Jobs (Rust, real Postgres):** `tests/jobs.rs` covers concurrent claims, lease expiry and fencing, backoff and the last attempt, reaping, crash recovery of an abandoned run, and the endpoints (§7.6).
 - **Matcher (Rust, no database):** unit tests per exception kind and per matching pass, four proptests (`tests/matcher_props.rs`, including meet-in-the-middle vs brute force) and fixture tests reproducing `ground_truth.csv` exactly on two fixture sets, plus `payouts.csv` groupings on `sweeps` (`tests/matcher_fixtures.rs`). See §7.2 and §7.3.
 - **Runs API (Rust):** `tests/recon_runs.rs` imports the fixtures through the router, runs a reconciliation and checks the counts per kind, stable exception keys across runs, paging, `as_of` and the error statuses.
 - **Eval (Python):** `tools/eval/tests` checks the scoring rules (TP/FP/FN, wrong kind, duplicate exceptions, n/a cases).
@@ -848,6 +937,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 16 | Defaults: fee tolerance 1 paisa; `missing_settlement` only once `business_date + 3 ≤ as_of` (default `as_of` = latest bank date); severity high ≥ ₹10,000, medium ≥ ₹500 or unexplained money | Zero tolerance; no `as_of` cut-off | A cut-off prevents false "missing" reports for orders still inside their settlement window; a 1-paisa tolerance absorbs rounding differences but can't hide the smallest real overcharge (24 paise). | 2026-12-07 |
 | 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. | 2026-12-07 |
 | 18 | Many-to-one (Stage 4): day totals first, then an exact meet-in-the-middle subset-sum over the leftover batches in the window, capped at 30 candidates, accepted only with exactly one solution | Day totals only; greedy accumulation by date; integer programming / a global assignment over all rows | Day totals catch the common case cheaply; the subset search catches sweeps that span days or skip a cycle. Requiring a unique exact solution keeps the "never guess" rule of decision 14. MITM makes 30 candidates cost 2 × 2^15 sums instead of 2^30. A global assignment is NP-hard and buys nothing measurable over a fixed processing order. The generator gained payout cycles and sweeps, with `payouts.csv` as the answer key, to test it. | 2026-12-08 |
+| 19 | Background jobs: one binary with a `ROLE` flag (`api`, `worker`, `all`); a Postgres `jobs` table claimed with `FOR UPDATE SKIP LOCKED`; 60 s leases with 20 s heartbeats; `attempts` as the fencing token; 3 attempts with 5 s × 2^n backoff (cap 5 min, ±20% jitter) | A separate worker binary; in-process background tasks in the API only; an external queue (Redis, RabbitMQ) | One image to build, test and deploy, scaled per role in compose. Postgres is already there and gives transactional enqueueing with no new infrastructure; SKIP LOCKED makes it a correct multi-consumer queue at this volume. Leases plus fencing survive worker crashes and stalls without a coordinator. | 2026-12-08 |
 
 ## 15. Security and privacy
 
@@ -867,6 +957,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - **`duplicate_refund` trusts the orders export:** a genuine refund newer than the export looks like a duplicate.
 - **Stage 2 fallback is O(batches × bank rows)**; fine at a few batches per day, needs an interval index if that grows a lot.
 - **Stage 4 is exact and sequential:** a sweep that also has a mismatch is not found (it stays an orphan plus missing payouts); rows are processed in date order, so two sweeps competing for one batch would be settled by that order rather than globally; a row with more than 30 candidate batches is only tried against day totals.
+- **Jobs:** workers poll (1 s when idle) rather than using `LISTEN/NOTIFY`; each worker runs one job at a time; finished jobs are never deleted (no retention yet); `peak_rss_kb` is per process, not per job, and Linux-only. A worker that lost its lease still finishes its computation before its write is refused: wasted work, never wrong data.
 - **The database enforces "one row, one batch" only for the one-to-one methods** (partial unique index). That a row used by Stage 4 is not also used by a one-to-one method is guaranteed by the matcher, not by a constraint.
 
 ## 17. Glossary

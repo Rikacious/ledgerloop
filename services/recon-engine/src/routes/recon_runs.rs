@@ -1,7 +1,8 @@
 //! `POST /recon-runs`, `GET /recon-runs/{id}` and `GET /recon-runs/{id}/exceptions`.
 //!
-//! Week 2 runs synchronously inside the request; week 3 turns the same
-//! [`store::run`](crate::recon::store::run) into a background job.
+//! `POST /recon-runs` runs synchronously inside the request: a shortcut for development and
+//! tests. The production path is `POST /reconciliations`, which queues a background job that
+//! calls the same [`store::run`](crate::recon::store::run).
 
 use axum::Json;
 use axum::body::Bytes;
@@ -38,7 +39,7 @@ pub async fn create(
             .map_err(|e| ApiError::Unprocessable(format!("invalid body: {e}")))?
             .as_of
     };
-    let summary = store::run(&state.pool, as_of).await?;
+    let summary = store::run(&state.pool, as_of, None).await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 

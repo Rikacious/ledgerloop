@@ -352,8 +352,8 @@ async fn rejects_invalid_requests_without_storing_anything(pool: PgPool) {
 #[sqlx::test]
 async fn upload_over_the_size_limit_is_rejected_with_413(pool: PgPool) {
     let router = app(AppState {
-        pool: pool.clone(),
         max_upload_bytes: 1024,
+        ..AppState::new(pool.clone())
     });
     let upload = Upload::new("orders", "orders.csv", fixture("orders.csv")); // ~57 KB
     let (status, _) = post_with(router, &upload).await;

@@ -1,4 +1,5 @@
-# Local development stack: Postgres 16 + recon-engine API.
+# Local development stack: Postgres 16 + recon-engine as one API and two workers.
+# All three run the same image; ROLE picks what each process does (DOCUMENTATION §7.6).
 #   docker compose up --build
 #   curl http://localhost:8080/health
 #
@@ -25,9 +26,11 @@ services:
   api:
     build:
       context: ./services/recon-engine
+    image: ledgerloop/recon-engine
     environment:
       DATABASE_URL: postgres://ledgerloop:ledgerloop@db:5432/ledgerloop
       BIND_ADDR: 0.0.0.0:8080
+      ROLE: api
       RUST_LOG: info,recon_engine=debug
     ports:
       - "8080:8080"
@@ -36,6 +39,23 @@ services:
         # Wait until Postgres accepts connections, not just until the
         # container has started. Otherwise the API's startup connect fails.
         condition: service_healthy
+
+  # Background workers: claim jobs from the `jobs` table (FOR UPDATE SKIP LOCKED).
+  # No port: they only talk to Postgres.
+  worker:
+    image: ledgerloop/recon-engine
+    environment:
+      DATABASE_URL: postgres://ledgerloop:ledgerloop@db:5432/ledgerloop
+      ROLE: worker
+      RUST_LOG: info,recon_engine=debug
+    deploy:
+      replicas: 2
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        # The api service builds the shared image and applies migrations first.
+        condition: service_started
 
 volumes:
   pgdata:

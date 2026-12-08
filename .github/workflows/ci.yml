@@ -93,7 +93,7 @@ jobs:
         # `shell: bash` adds -o pipefail, so a failing script isn't hidden by `tee`.
         shell: bash
         run: |
-          BIND_ADDR=127.0.0.1:8080 RUST_LOG=info \
+          BIND_ADDR=127.0.0.1:8080 ROLE=all RUST_LOG=info \
             services/recon-engine/target/debug/recon-engine > api.log 2>&1 &
           API=http://127.0.0.1:8080 bash scripts/eval_smoke.sh | tee eval-output.txt
           {

@@ -1,8 +1,10 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use recon_engine::jobs::worker;
 use recon_engine::{AppState, app, config::Config};
 use sqlx::postgres::PgPoolOptions;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -31,21 +33,46 @@ async fn main() -> anyhow::Result<()> {
         .run(&pool)
         .await
         .context("running database migrations")?;
-    tracing::info!("database migrations applied");
+    tracing::info!(role = ?config.role, "database migrations applied");
 
-    let listener = tokio::net::TcpListener::bind(config.bind_addr)
-        .await
-        .with_context(|| format!("binding {}", config.bind_addr))?;
-    tracing::info!(addr = %config.bind_addr, "recon-engine listening");
+    // One signal, two listeners: the HTTP server and the worker loop both stop on it.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop_tx.send(true);
+    });
 
-    let state = AppState {
-        pool,
-        max_upload_bytes: config.max_upload_bytes,
-    };
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server error")?;
+    let worker = config.role.runs_jobs().then(|| {
+        tokio::spawn(worker::run(
+            pool.clone(),
+            config.worker.clone(),
+            stop_rx.clone(),
+        ))
+    });
+
+    if config.role.serves_http() {
+        let listener = tokio::net::TcpListener::bind(config.bind_addr)
+            .await
+            .with_context(|| format!("binding {}", config.bind_addr))?;
+        tracing::info!(addr = %config.bind_addr, "recon-engine listening");
+
+        let state = AppState {
+            pool,
+            max_upload_bytes: config.max_upload_bytes,
+            job_max_attempts: config.job_max_attempts,
+        };
+        let mut stop = stop_rx.clone();
+        axum::serve(listener, app(state))
+            .with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|&s| s).await;
+            })
+            .await
+            .context("HTTP server error")?;
+    }
+    // The worker finishes the job it is running before it returns.
+    if let Some(worker) = worker {
+        worker.await.context("worker task panicked")?;
+    }
 
     tracing::info!("recon-engine stopped");
     Ok(())

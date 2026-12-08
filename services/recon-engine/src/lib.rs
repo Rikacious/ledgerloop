@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod importer;
 pub mod ingest;
+pub mod jobs;
 pub mod money;
 pub mod recon;
 mod routes;
@@ -23,14 +24,17 @@ pub struct AppState {
     pub pool: PgPool,
     /// Upload limit for `POST /imports`, in bytes.
     pub max_upload_bytes: usize,
+    /// Attempts a job queued by the API gets (`JOB_MAX_ATTEMPTS`).
+    pub job_max_attempts: i32,
 }
 
 impl AppState {
-    /// State with the default upload limit ([`config::DEFAULT_MAX_UPLOAD_MB`]).
+    /// State with the default upload limit and job attempts.
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
             max_upload_bytes: config::DEFAULT_MAX_UPLOAD_MB * 1024 * 1024,
+            job_max_attempts: config::DEFAULT_JOB_MAX_ATTEMPTS,
         }
     }
 }
@@ -50,5 +54,10 @@ pub fn app(state: AppState) -> Router {
             "/recon-runs/{id}/exceptions",
             get(routes::recon_runs::exceptions),
         )
+        .route(
+            "/reconciliations",
+            post(routes::jobs::create_reconciliation),
+        )
+        .route("/jobs/{id}", get(routes::jobs::get))
         .with_state(state)
 }

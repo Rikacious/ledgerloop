@@ -1,6 +1,6 @@
 //! Reconciliation runs in Postgres: load a consistent snapshot, run the pure matcher on a
-//! blocking thread, write the results. No HTTP here, so a background job (week 3) can call
-//! [`run`] unchanged.
+//! blocking thread, write the results. No HTTP here: `POST /recon-runs` calls [`run`]
+//! directly and the `reconcile` background job (`crate::jobs`) calls it with its job id.
 //!
 //! Flow:
 //! 1. Load all three inputs in one `REPEATABLE READ, READ ONLY` transaction, so orders,
@@ -47,6 +47,8 @@ pub struct KindTotal {
 #[derive(Debug, Serialize)]
 pub struct RunSummary {
     pub id: i64,
+    /// The background job that produced this run; `None` for `POST /recon-runs`.
+    pub job_id: Option<i64>,
     pub status: String,
     pub as_of: NaiveDate,
     pub started_at: DateTime<Utc>,
@@ -68,6 +70,7 @@ pub struct RunSummary {
 #[derive(sqlx::FromRow)]
 struct RunRecord {
     id: i64,
+    job_id: Option<i64>,
     status: String,
     as_of: NaiveDate,
     started_at: DateTime<Utc>,
@@ -111,21 +114,27 @@ pub struct ExceptionPage {
 }
 
 /// Start, compute and store a run. `as_of` defaults to the latest bank value date.
-pub async fn run(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<RunSummary, RunError> {
+pub async fn run(
+    pool: &PgPool,
+    as_of: Option<NaiveDate>,
+    job_id: Option<i64>,
+) -> Result<RunSummary, RunError> {
     let started = Instant::now();
     let input = load_input(pool, as_of).await?;
     let load_ms = millis(started);
 
-    let run_id: i64 = sqlx::query_scalar("INSERT INTO recon_runs (as_of) VALUES ($1) RETURNING id")
-        .bind(input.as_of)
-        .fetch_one(pool)
-        .await?;
+    let run_id: i64 =
+        sqlx::query_scalar("INSERT INTO recon_runs (as_of, job_id) VALUES ($1, $2) RETURNING id")
+            .bind(input.as_of)
+            .bind(job_id)
+            .fetch_one(pool)
+            .await?;
 
     if let Err(e) = compute_and_store(pool, run_id, input, started, load_ms).await {
         // Best effort: the original error matters more than a failure to record it.
         let recorded = sqlx::query(
             "UPDATE recon_runs SET status = 'failed', finished_at = clock_timestamp(), error = $2
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'running'",
         )
         .bind(run_id)
         .bind(e.to_string())
@@ -163,13 +172,13 @@ async fn compute_and_store(
     let c = &output.counts;
     // clock_timestamp(), not now(): now() is the transaction's start time, which would
     // record when the write began rather than when the run finished.
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE recon_runs
          SET status = 'succeeded', finished_at = clock_timestamp(), elapsed_ms = $2,
              orders_matched = $3, orders_unmatched = $4, batches_matched = $5,
              batches_unmatched = $6, bank_rows_unmatched = $7, exceptions_total = $8,
              subset_cap_exceeded = $9, subset_ambiguous = $10
-         WHERE id = $1",
+         WHERE id = $1 AND status = 'running'",
     )
     .bind(run_id)
     .bind(elapsed_ms)
@@ -183,6 +192,13 @@ async fn compute_and_store(
     .bind(count(c.subset_ambiguous)?)
     .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        // Another worker took over this run's job and marked the run abandoned while this
+        // one was still computing (see `abandon_runs`). Its results must not be committed.
+        return Err(RunError::Invalid(format!(
+            "run {run_id} is no longer running (abandoned); results discarded"
+        )));
+    }
     tx.commit().await?;
     let write_ms = millis(writing);
 
@@ -491,13 +507,29 @@ async fn insert_exceptions(
     Ok(())
 }
 
+/// Crash recovery: marks the runs a job left `running` as failed. A worker calls this when
+/// it claims a job, before starting a new run: if an earlier attempt's worker died (or lost
+/// its lease), its run would otherwise stay `running` forever. Returns how many were marked.
+pub async fn abandon_runs(pool: &PgPool, job_id: i64) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE recon_runs
+         SET status = 'failed', finished_at = clock_timestamp(),
+             error = 'abandoned: the job''s lease expired before the run finished'
+         WHERE job_id = $1 AND status = 'running'",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 // ---------------------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------------------
 
 pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx::Error> {
     let record: Option<RunRecord> = sqlx::query_as(
-        "SELECT id, status, as_of, started_at, finished_at, elapsed_ms, error, orders_matched,
+        "SELECT id, job_id, status, as_of, started_at, finished_at, elapsed_ms, error, orders_matched,
                 orders_unmatched, batches_matched, batches_unmatched, bank_rows_unmatched,
                 subset_cap_exceeded, subset_ambiguous, exceptions_total
          FROM recon_runs WHERE id = $1",
@@ -519,6 +551,7 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
 
     Ok(Some(RunSummary {
         id: r.id,
+        job_id: r.job_id,
         status: r.status,
         as_of: r.as_of,
         started_at: r.started_at,
