@@ -38,6 +38,7 @@
 | 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run. Added `docs/daily-reports/` (entry 001) and made `/session-end` write a daily report. | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
 | 2026-12-07 (2) | Week 1 complete: datagen (formats, 7 anomaly types, ground truth, malformed rows), ingestion schema, float-free Rust parsers, idempotent `POST/GET /imports`, 100k benchmark (orders 21,490 rows/s, settlements 19,050 rows/s; 0 rows on re-import; 203/203 malformed rows reported). Pushed; CI green. Journal J-002 to J-005. | sqlx 0.9 `SqlSafeStr` (J-003); unexplained server-vs-curl clock gap (J-004) | Week 2: agree the matching approach (stages 1–3, exceptions) before implementing |
 | 2026-12-07 (3) | Week 2 complete: matching schema, pure matcher (stages 1–3, 9 exception kinds), runs API, `recon-eval`, CI eval job (DoD). Measured: 100% precision/recall on synthetic data (small, half-UTR, 100k); 100k run 6.31 s, ~95% of it writing matches. Pushed; CI green. Journal J-006 to J-008. | FK write cost (J-006, deferred); `now()` timestamp bug (J-007) | Week 3: many-to-one matching (stage 4), job runner, 1M benchmark; decide the FK question |
+| 2026-12-08 | Week 3 complete (commits `d2d73f9` … `9d6f052`): generator payout cycles and sweeps, Stage 4 many-to-one matching, background jobs with leases, exception workflow, matches and daily report, COPY import, 1M benchmark and checkpoint decisions 23–26. Measured at 1M: run 96.2 s → 11.9 s; imports 67.8 / 77.9 s → 39.0 / 42.1 s; accuracy 17,109 / 17,109. A harder eval found and fixed a real matcher defect (J-010). Kill test: takeover after the 60 s lease. Not pushed. | The collation fix moved nothing end to end; `ON CONFLICT` was the real cost (J-011). Dropping the FKs broke the bench reset's cascade (J-012). | Push and confirm CI green; then Week 4: the GST invoice extractor (agree the test-set approach and the LLM provider interface first) |
 
 ---
 
@@ -740,6 +741,44 @@ WEEK REVIEW TEMPLATE
   - harder accuracy cases: several batches per day, many-to-one (week 3);
   - the `order_ref` fallback is covered only by unit tests (generated data always has matching `payment_id`s).
 - **What I'd do differently:** time each phase of a run from the first version, so the write cost shows up immediately.
+
+
+### Week 3 review (2026-12-08)
+- **Planned:** Stage 4 many-to-one matching (day totals, then a capped meet-in-the-middle subset-sum); a job runner (`SKIP LOCKED`, leases, retries with backoff) running reconciliations; REST endpoints for jobs, matches, exceptions (status and notes) and a daily report; performance (`COPY`, indexes, matcher batching, a 1M-order benchmark).
+- **Done:** everything except matcher batching, which was declined on measurement (decision 26). 9 commits (`d2d73f9` … `9d6f052`):
+  - the generator gained payout cycles, sweeps and the `payouts.csv` answer key;
+  - Stage 4 (decision 18) and the pass reorder (decision 22);
+  - jobs with leases, heartbeats, a fencing token and crash recovery (decision 19);
+  - the exception workflow keyed by `exception_key` (decision 20);
+  - `COPY` import (decision 21), then the anti-join under a lock (decision 25);
+  - FKs dropped on `order_settlement_matches` (decision 23); `COLLATE "C"` (decision 24).
+
+  DoD met (DOCUMENTATION §13):
+  - **the 1M benchmark:** M1 (Ryzen 7 7840HS, 15.3 GB, Docker Desktop WSL2), release image, 2 workers;
+    - imports: orders 39.0 s (25,700 rows/s), settlements 42.1 s (24,400 rows/s);
+    - reconciliation: 11.9 s median (84,000 orders/s);
+    - peak memory: ~980 MB `VmHWM`;
+  - **the accuracy re-run including batch mismatches:**
+    - three 5,000-order scenarios: batch_mismatch 6/6, 18/18 and 18/18; everything else 100%; groupings exact;
+    - 1M: 17,109 / 17,109 with 10/10 batch mismatches.
+- **Slipped (and why):**
+  - matcher batching was not built: peak memory grows linearly, ~1 KB per order, so 1M orders a month fits in ~1 GB (decision 26, future work);
+  - the commits are not pushed yet, so CI hasn't run on week 3.
+- **Metrics snapshot** (M1, 2026-12-08):
+  - 1M run: 96.2 s → 11.9 s (write 89.4 s → 5.2–5.9 s);
+  - 1M imports: 67.8 / 77.9 s → 39.0 / 42.1 s; 100k imports: 5.72 / 6.56 s → 3.29 / 4.15 s;
+  - kill test: takeover 60.03 s after the claim, job succeeded on attempt 2;
+  - list endpoints at 1M: 4–19 ms, except a late-day order-matches filter (230–320 ms) and `/reports/daily` (405–527 ms);
+  - tests: 96 Rust, 79 Python.
+- **Biggest problem this week:** [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost). A fix chosen from an incomplete diagnosis moved nothing. Measuring the exact statement found that `ON CONFLICT` was the real cost. Close second: [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass), the first real matcher defect, found only because the eval was made harder than planned.
+- **Not done / carried over:**
+  - push the week's commits and confirm CI green;
+  - the two slow read paths (per-run totals at write time would fix both, §16);
+  - imports of one kind are serialised: a lock per (kind, merchant) once there are merchants;
+  - the unexplained 0.36 s FK readings (J-011).
+- **What I'd do differently:**
+  - profile the exact production statement before choosing a fix;
+  - when dropping a foreign key, search for every path that relied on its cascade, scripts included.
 
 ---
 

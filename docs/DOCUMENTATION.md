@@ -2,7 +2,7 @@
 
 > **Report 2 of 3.** Describes the system **as built**. Plans are in `BUILD_PLAN.md`, problems and fixes in `ENGINEERING_JOURNAL.md`, and per-session explainers with interview questions in `daily-reports/`.
 >
-> **Version:** 0.1 · **Last updated:** 2026-12-07
+> **Version:** 0.1 · **Last updated:** 2026-12-08
 
 <!-- HOW TO MAINTAIN THIS FILE
 - Update a section in the same change that alters the behaviour it describes.
@@ -75,6 +75,10 @@ Week 3:
 - Background jobs: `POST /reconciliations` queues a reconciliation that a worker process runs; `GET /jobs/{id}` reports its status and result. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold leases renewed by heartbeats, retry with exponential backoff, and recover runs left behind by a crashed worker ([§7.6](#76-background-jobs)).
 - Exception workflow: `GET /exceptions` (filter by run, kind and status), `PATCH /exceptions/{id}` (status, assignee, note) with an event history. A status belongs to the stable `exception_key`, so "resolved" carries over to later runs ([§7.5](#75-exceptions-workflow)).
 - `GET /matches` (order and batch matches of a run) and `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) ([§8](#8-api-reference)).
+- Scale, measured at 1M orders (§13):
+  - imports load with `COPY` through a staging table and skip duplicates with an anti-join under a per-kind lock: 39.0 s for 1,001,000 orders;
+  - a full reconciliation takes 11.9 s (median of 3), with ~980 MB peak memory;
+  - accuracy is 17,109 / 17,109 ([§7.1](#71-ingestion), decisions 23–26).
 
 ## 4. Architecture
 
@@ -124,9 +128,13 @@ The API waits for Postgres to be healthy (compose `service_healthy`), applies th
 
 ## 6. Data model
 
-<!-- TODO (week 3): jobs table; performance indexes. -->
-
-Migrations: `services/recon-engine/migrations/20261207092929_ingestion.sql` (imported data) and `20261207130140_matching.sql` (runs, matches, exceptions).
+Migrations in `services/recon-engine/migrations/`:
+- `20261207092929_ingestion.sql`: imported data;
+- `20261207130140_matching.sql`: runs, matches, exceptions;
+- `20261208100000_many_to_one.sql`: Stage 4 methods, partial unique index;
+- `20261208120000_jobs.sql`: the job queue;
+- `20261208140000_exception_workflow.sql`: exception states and events;
+- `20261208160000_checkpoint.sql` and `20261208170000_order_matches_run_fk.sql`: drop the FKs on `order_settlement_matches` and switch id columns to `COLLATE "C"` (decisions 23–24).
 
 **Conventions**
 - **Money** is `BIGINT` paise everywhere. No floats, no `numeric`.
@@ -263,9 +271,9 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 
 **Jobs** (migration `20261208120000_jobs.sql`, §7.6): `jobs (id, kind, payload jsonb, status queued|running|succeeded|failed, attempts, max_attempts, run_after, lease_expires_at, locked_by, last_error, result jsonb, created_at, updated_at)`, indexed on `(status, run_after)` for the claim query. `recon_runs.job_id` (nullable FK) links a run to the job that produced it; it is null for `POST /recon-runs`.
 
-**Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so week 3 can carry a status or note from one run to the next. Deleting a run cascades to its results.
+**Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so a status or note carries from one run to the next (§7.5). Deleting a run cascades to its batch matches and exceptions, but not to its order matches, which have no foreign keys (decision 23).
 
-**Indexes:** the unique keys above, plus `import_errors (import_id, line_no)` for listing errors and `exceptions (run_id, id)` for paging a run's exceptions. The week 2 matcher reads whole tables into memory (decision 12), so it needs no lookup indexes; any others are added in week 3, based on query plans and measurements.
+**Indexes:** the unique keys above, plus `import_errors (import_id, line_no)` for listing errors and `exceptions (run_id, id)` for paging a run's exceptions. The week 3 migrations add `jobs (status, run_after)`, `recon_runs (job_id)`, `exception_events (exception_key, id)` and the partial unique index on `batch_bank_matches`. The matcher reads whole tables into memory (decision 12), so it needs no lookup indexes. The list endpoints were measured at 1M orders; no further index was added, because none helped (§13).
 
 ## 7. Components
 
@@ -349,7 +357,7 @@ Since week 3 the rows go in through `COPY` (decision 21; until then, batched `IN
 - **An anti-join is race-free only if nobody else inserts the same keys meanwhile.** So each import first takes a transaction-scoped advisory lock per kind (`pg_advisory_xact_lock`). Imports of the same kind run one after another; different kinds still run in parallel. `tests/imports.rs` uploads two overlapping files at once: without the lock the test failed 3 runs out of 5 (one import hit the unique index), and with it 5 out of 5 passed.
 - Idempotency and the counts are unchanged; all week 1 import tests pass as they were.
 
-The import log line now splits the time into `parse_ms` (hashing, duplicate lookup and parsing) and `write_ms` (the whole transaction). Measured at 100k rows: parse 53–140 ms, write 5.8–6.7 s (§13, J-009).
+The import log line now splits the time into `parse_ms` (hashing, duplicate lookup and parsing) and `write_ms` (the whole transaction). Measured at 100k rows with `ON CONFLICT`: parse 53–140 ms, write 5.8–6.7 s (§13, J-009). With the anti-join (decision 25): parse 48–180 ms, write 3.2–4.5 s.
 
 - **Parsing happens before the transaction opens**, so the transaction only holds locks while writing.
 - **One transaction per file:** a failure (e.g. the database restarting mid-import) leaves no partial import behind. Retrying is safe, because nothing was claimed.
@@ -988,7 +996,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 
 **Reading these numbers honestly:**
 - 100% is what a correct matcher *should* score on this generator. The generator and the matcher share the contract rules, each entity has at most one anomaly, and there is one batch per day, so real ambiguity is rare. The scores show the stages are wired correctly and the ₹ amounts are right; they are not evidence of accuracy on real bank data.
-- The harder cases come in week 3: several settlements per bank credit (many-to-one), and a re-run including more batch mismatches.
+- The harder cases (several settlements per bank credit, more batch mismatches) were added in week 3; see "Accuracy, week 3" below.
 - Only 3 batch mismatches and 4 orphan credits exist at 100k, so those two rows are thin evidence. The half-UTR run is the better test of the fallback passes.
 - `elapsed_ms` again reads slightly above curl's time (J-004).
 

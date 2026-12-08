@@ -9,3 +9,4 @@ File naming: `NNN-YYYY-MM-DD-<topic>.md`, numbered in order.
 | [001](001-2026-12-07-week0-foundation.md) | 2026-12-07 | 0 | Foundation: Rust service, `/health`, migrations, Docker, CI |
 | [002](002-2026-12-07-week1-data-and-ingestion.md) | 2026-12-07 | 1 | Synthetic data generator, ingestion schema, idempotent import API, 100k baseline |
 | [003](003-2026-12-07-week2-matching-engine.md) | 2026-12-07 | 2 | Matching engine: pure matcher, snapshot runs API, eval and CI accuracy check, FK write cost |
+| [004](004-2026-12-08-week3-hard-cases-jobs-scale.md) | 2026-12-08 | 3 | Many-to-one matching, Postgres job queue with leases, exception workflow, 1M benchmark: run 96 s → 12 s |
