@@ -90,6 +90,7 @@ Week 4 (in progress):
   - a review queue with corrections;
   - approval writes a transactional outbox to recon-engine;
   - LLM cost and latency are logged per call ([§7.7](#77-invoice-extractor), [§7.9](#79-payables-integration)).
+- Payables in recon-engine: `POST /payables` receives approved invoices idempotently on the bill key (repeat → `200`, changed bill → `409`, never overwritten); `GET /payables` pages them ([§7.9](#79-payables-integration)).
 
 ## 4. Architecture
 
@@ -113,7 +114,7 @@ flowchart LR
     U[Reviewer / client] -->|"HTTP :8090 POST /invoices,<br/>PATCH, approve"| X["invoice-extractor<br/>(Python, FastAPI)"]
     X -->|"PDF / image → structured JSON"| L["Claude API<br/>(claude-opus-5-5)"]
     X -->|"schema extractor:<br/>invoices, extractions, outbox"| DB
-    X -->|"outbox sender: POST /payables<br/>(week 4 step 5)"| API
+    X -->|"outbox sender: POST /payables<br/>(idempotent on the bill key)"| API
 ```
 
 - **invoice-extractor** (Python, added in week 4): upload → LLM extraction (cached by file hash) → GST rules + evidence + confidence → `extracted` or `needs_review` → approve → outbox → recon-engine (§7.7–§7.9).
@@ -287,6 +288,8 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 **Exception workflow** (migration `20261208140000_exception_workflow.sql`, §7.5): `exception_states (exception_key PK, status open|in_review|resolved|ignored, assignee, updated_at)`. No row means `open`. `exception_events (id, exception_key FK, from_status, to_status, assignee, note, created_at)` is append-only, indexed on `(exception_key, id)`. `exceptions.business_date` is the IST day an exception belongs to; it is null for runs made before the column existed.
 
 **Jobs** (migration `20261208120000_jobs.sql`, §7.6): `jobs (id, kind, payload jsonb, status queued|running|succeeded|failed, attempts, max_attempts, run_after, lease_expires_at, locked_by, last_error, result jsonb, created_at, updated_at)`, indexed on `(status, run_after)` for the claim query. `recon_runs.job_id` (nullable FK) links a run to the job that produced it; it is null for `POST /recon-runs`.
+
+**Payables** (migration `20261208180000_payables.sql`, §7.9): `payables (id, supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, source_invoice_id, received_at)`. `payables_bill_key` is UNIQUE on `(supplier_gstin, financial_year, invoice_no)`, the same bill key as the extractor's `invoices_bill_key`. CHECKs: the GSTIN format, `invoice_no` normalised (`^[A-Z0-9/-]{1,16}$`), FY shaped `YYYY-YY`, `total_paise ≥ 0`. The three key columns use the byte collation (decision 24). `source_invoice_id` is `extractor.invoices.id` with no foreign key: the two services do not share tables. Ids can have gaps: an `INSERT … ON CONFLICT DO NOTHING` that finds the bill already present still uses up an identity value.
 
 **Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so a status or note carries from one run to the next (§7.5). Deleting a run cascades to its batch matches and exceptions, but not to its order matches, which have no foreign keys (decision 23).
 
@@ -772,7 +775,7 @@ The LLM only *reads* the invoice. Whether the invoice is a valid GST invoice is 
 
 ### 7.9 Payables integration
 
-<!-- TODO (week 4 step 5 / week 5): recon-engine's POST /payables and payables table; matching payables against bank debits. -->
+<!-- TODO (week 5): matching payables against bank debits. -->
 
 **From approval to recon-engine: a transactional outbox** (decision 31, `services/invoice-extractor/src/invoice_extractor/outbox.py`).
 
@@ -786,11 +789,32 @@ The LLM only *reads* the invoice. Whether the invoice is a valid GST invoice is 
    - anything else (`5xx`, no answer, and also `404`, `401` or `429`): the row is retried after `min(cap, base × 2^(attempt−1))` with equal jitter (half fixed, half random).
 4. Each outcome is written only if `attempts` still equals the claimed value. A slow send whose lease ran out can't overwrite a newer claim's result.
 
-A `404` is retried because the compose check found it: until recon-engine has `POST /payables` (week 4 step 5), every send gets a 404. Treating that as final would have dropped every approved payable; instead they wait in the outbox and go through once the endpoint exists. A row stays `pending` across an extractor restart (checked in compose: attempt 4 before the restart, attempt 5 after).
+A `404` is retried because the compose check found it: before recon-engine had `POST /payables`, every send got a 404. Treating that as final would have dropped every approved payable; instead they waited in the outbox and went through once the endpoint existed (attempt 10, in compose). The same holds for an older recon-engine during a rolling deploy. A row stays `pending` across an extractor restart (checked in compose: attempt 4 before the restart, attempt 5 after).
 
 **Delivery guarantee:** at least once, plus an idempotent receiver. A crash after recon-engine accepted but before the row was marked `sent` means a re-send after the lease. recon-engine answers `200` for an identical payload on the same bill key, so the payable is recorded once (tested with a mock recon-engine).
 
 **Payload:** `supplier_gstin`, `supplier_name`, `invoice_no`, `invoice_date`, `financial_year`, `total_paise` (the grand total) and `source_invoice_id`. The invoice number is sent normalised (case and spaces removed), the same form the duplicate key uses.
+
+**The receiving end: recon-engine `POST /payables`** (`services/recon-engine/src/payables.rs`, `src/routes/payables.rs`).
+
+1. **Parse.** The body is parsed from raw bytes with serde, as in `POST /reconciliations`, so a malformed body is a JSON `422` from our error type and not axum's plain-text rejection. Unknown fields are refused (`deny_unknown_fields`), and `total_paise` must be a JSON integer: `123.5` is a `422`, never rounded.
+2. **Validate**, reporting every problem at once (`422`):
+   - the GSTIN format and its mod-36 check character (the same algorithm as the extractor, tested against published GSTINs);
+   - `supplier_name` 1–200 characters after trimming;
+   - `invoice_no` already normalised: 1–16 characters of `A-Z 0-9 - /`;
+   - `financial_year` equals the FY of `invoice_date` (April–March);
+   - `total_paise ≥ 0`.
+
+   The extractor checked all of this before approving, but this is recon-engine's boundary, and it should not trust its callers. The table's CHECKs stand behind both.
+3. **Insert or recognise a repeat**, in one statement: `INSERT … ON CONFLICT ON CONSTRAINT payables_bill_key DO NOTHING RETURNING …`.
+   - A row comes back: `201` with the payable.
+   - Nothing comes back: the bill exists. It is read and compared with the request on `supplier_name`, `invoice_date`, `total_paise` and `source_invoice_id`. If they are all equal, this is the same delivery again: `200` with the stored payable, which keeps its original `received_at`. If any differ: `409` `{error, differing_fields, existing}`. The stored payable is **never overwritten**, and the extractor marks its outbox row `failed` for a person to look at.
+
+   Two concurrent deliveries of the same bill are safe without a lock. The unique constraint lets exactly one insert win, and the other sees the winner (tested with 8 parallel requests: one `201`, seven `200`, one row).
+
+**Why compare instead of upserting:** an `ON CONFLICT DO UPDATE` would make a corrected total silently replace a payable that week 5 may already have matched to a bank debit. A bill whose amount changed is a business event (a credit note, or a mistake), so it is surfaced as a conflict.
+
+**`GET /payables`** pages in id order with a keyset cursor (`after_id` → `next_after_id`, `limit` default 100, max 1,000), optionally for one `supplier_gstin`. Week 5's matcher and the eval read payables through it.
 
 ## 8. API reference
 
@@ -806,6 +830,8 @@ A `404` is retried because the compose check found it: until recon-engine has `P
 | extractor | PATCH | `/invoices/{id}` | Reviewer corrects or confirms fields; re-validated | JSON `{reviewer, fields: {name: value}, lines?}` | `200` invoice; `409` approved/rejected; `422` unknown field |
 | extractor | POST | `/invoices/{id}/approve` | Approve; writes the outbox row in the same transaction | JSON `{reviewer}` | `200`; `409` with the open reasons if anything is in doubt |
 | extractor | POST | `/invoices/{id}/reject` | Reject; releases the bill key | JSON `{reviewer, reason}` | `200`; `409` if not open |
+| recon | POST | `/payables` | Receive an approved purchase invoice (from the extractor's outbox); idempotent on (supplier GSTIN, FY, invoice number) | JSON `{supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, source_invoice_id}` | `201` payable; `200` same payable again; `409` `{error, differing_fields, existing}`; `422` invalid, with every problem |
+| recon | GET | `/payables` | List payables in id order | `?supplier_gstin=`, `?after_id=`, `?limit=` (default 100, max 1,000) | `200` `{payables, next_after_id}` |
 | recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
 | recon | GET | `/imports/{id}` | Import counts and rejected rows | `?limit=N` row errors (default 100, max 10,000) | `200` import summary, `404` |
 | recon | POST | `/recon-runs` | Run a reconciliation over everything imported (synchronous in week 2) | optional JSON `{"as_of": "YYYY-MM-DD"}` | `201` run summary, `422` bad body |
@@ -1013,6 +1039,7 @@ curl -X PATCH -H "Content-Type: application/json" \
      -d '{"reviewer":"asha","fields":{"grand_total":"1,23,721.00"}}' http://localhost:8090/invoices/3
 curl -X POST -H "Content-Type: application/json" -d '{"reviewer":"asha"}' \
      http://localhost:8090/invoices/4/approve
+curl http://localhost:8080/payables          # the outbox delivers it within seconds
 ```
 
 Outside Docker: `uv run invoice-extractor`, with `EXTRACTOR_DATABASE_URL` and the other §9 variables exported. It applies its migrations at startup. The image is 318 MB: Python 3.11 slim plus the dependencies, running as uid 10001.
@@ -1023,6 +1050,8 @@ Outside Docker: `uv run invoice-extractor`, with `EXTRACTOR_DATABASE_URL` and th
 - a JPEG scan → `extracted`;
 - the injected `tax_rate_mismatch` → `needs_review` with exactly `rule_failed: line_tax`, and approving it → 409;
 - approving a clean invoice → 200, then the outbox retried recon-engine's 404 with backoff and kept the row across an extractor restart.
+- After recon-engine gained `POST /payables` (step 5), the image was rebuilt. The waiting row was delivered on its 10th attempt (`201`), and recon-engine held exactly one payable for invoice 4. Re-posting the same payload by hand → `200`, still one row.
+- With recon-engine stopped, approving invoice 1 → 200. Its outbox row stayed `pending`, with `ConnectError: [Errno -5] No address associated with hostname`. After `docker compose start api` it was delivered on attempt 4 (`201`), once. `GET /payables` then listed two payables.
 - Without a key and without fake mode, an upload → 502 *"no API credentials: set ANTHROPIC_API_KEY or run `ant auth login`"*, and nothing is stored. Before the fix this was a bare 500, because anthropic 2.18 raises a plain `TypeError` when it finds no credentials; the provider now maps exactly that error to `config`.
 
 **Run the checks** (these are the same ones CI runs)

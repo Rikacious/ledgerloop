@@ -265,14 +265,49 @@ async fn natural_keys_use_the_byte_collation(pool: PgPool) {
            AND (table_name, column_name) IN (('orders', 'order_id'),
                 ('settlement_lines', 'txn_id'), ('bank_transactions', 'account_ref'),
                 ('exceptions', 'exception_key'), ('exception_states', 'exception_key'),
-                ('exception_events', 'exception_key'))
+                ('exception_events', 'exception_key'), ('payables', 'supplier_gstin'),
+                ('payables', 'invoice_no'), ('payables', 'financial_year'))
          ORDER BY 1, 2",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(columns.len(), 6);
+    assert_eq!(columns.len(), 9);
     for (table, column, collation) in columns {
         assert_eq!(collation.as_deref(), Some("C"), "{table}.{column}");
     }
+}
+
+/// Behind `POST /payables` validation, the table itself refuses a second payable for a bill
+/// and the values the API would never send.
+#[sqlx::test]
+async fn payables_are_unique_per_bill_and_checked(pool: PgPool) {
+    let insert = |gstin: &'static str, no: &'static str, paise: i64| {
+        sqlx::query(
+            "INSERT INTO payables (supplier_gstin, supplier_name, invoice_no, invoice_date,
+                                   financial_year, total_paise, source_invoice_id)
+             VALUES ($1, 'S', $2, '2026-10-17', '2026-27', $3, 1)",
+        )
+        .bind(gstin)
+        .bind(no)
+        .bind(paise)
+    };
+    insert("27AAPFU0939F1ZV", "INV-1", 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dup = insert("27AAPFU0939F1ZV", "INV-1", 200).execute(&pool).await;
+    assert_eq!(violated(dup.unwrap_err()), "payables_bill_key");
+    let negative = insert("27AAPFU0939F1ZV", "INV-2", -1).execute(&pool).await;
+    assert_eq!(
+        violated(negative.unwrap_err()),
+        "payables_total_paise_check"
+    );
+    let lower = insert("27AAPFU0939F1ZV", "inv-3", 1).execute(&pool).await;
+    assert_eq!(violated(lower.unwrap_err()), "payables_invoice_no_check");
+    let gstin = insert("27AAPFU0939F1Z", "INV-4", 1).execute(&pool).await;
+    assert_eq!(
+        violated(gstin.unwrap_err()),
+        "payables_supplier_gstin_check"
+    );
 }
