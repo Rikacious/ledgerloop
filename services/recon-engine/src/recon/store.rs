@@ -58,6 +58,8 @@ pub struct RunSummary {
     pub batches_matched: i32,
     pub batches_unmatched: i32,
     pub bank_rows_unmatched: i32,
+    pub subset_cap_exceeded: i32,
+    pub subset_ambiguous: i32,
     pub exceptions_total: i32,
     /// Keyed by kind name; kinds with no exceptions are left out.
     pub exceptions_by_kind: BTreeMap<String, KindTotal>,
@@ -77,6 +79,8 @@ struct RunRecord {
     batches_matched: i32,
     batches_unmatched: i32,
     bank_rows_unmatched: i32,
+    subset_cap_exceeded: i32,
+    subset_ambiguous: i32,
     exceptions_total: i32,
 }
 
@@ -163,7 +167,8 @@ async fn compute_and_store(
         "UPDATE recon_runs
          SET status = 'succeeded', finished_at = clock_timestamp(), elapsed_ms = $2,
              orders_matched = $3, orders_unmatched = $4, batches_matched = $5,
-             batches_unmatched = $6, bank_rows_unmatched = $7, exceptions_total = $8
+             batches_unmatched = $6, bank_rows_unmatched = $7, exceptions_total = $8,
+             subset_cap_exceeded = $9, subset_ambiguous = $10
          WHERE id = $1",
     )
     .bind(run_id)
@@ -174,6 +179,8 @@ async fn compute_and_store(
     .bind(count(c.batches_unmatched)?)
     .bind(count(c.bank_rows_unmatched)?)
     .bind(count(output.exceptions.len())?)
+    .bind(count(c.subset_cap_exceeded)?)
+    .bind(count(c.subset_ambiguous)?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -423,16 +430,7 @@ async fn insert_batch_matches(
                 .map(|m| m.bank_transaction_id)
                 .collect::<Vec<_>>(),
         )
-        .bind(
-            chunk
-                .iter()
-                .map(|m| match m.method {
-                    super::model::BatchMatchMethod::Utr => "utr",
-                    super::model::BatchMatchMethod::AmountWindow => "amount_window",
-                    super::model::BatchMatchMethod::AmountTolerance => "amount_tolerance",
-                })
-                .collect::<Vec<_>>(),
-        )
+        .bind(chunk.iter().map(|m| m.method.as_str()).collect::<Vec<_>>())
         .bind(chunk.iter().map(|m| m.batch_net_paise).collect::<Vec<_>>())
         .bind(
             chunk
@@ -501,7 +499,7 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
     let record: Option<RunRecord> = sqlx::query_as(
         "SELECT id, status, as_of, started_at, finished_at, elapsed_ms, error, orders_matched,
                 orders_unmatched, batches_matched, batches_unmatched, bank_rows_unmatched,
-                exceptions_total
+                subset_cap_exceeded, subset_ambiguous, exceptions_total
          FROM recon_runs WHERE id = $1",
     )
     .bind(id)
@@ -532,6 +530,8 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
         batches_matched: r.batches_matched,
         batches_unmatched: r.batches_unmatched,
         bank_rows_unmatched: r.bank_rows_unmatched,
+        subset_cap_exceeded: r.subset_cap_exceeded,
+        subset_ambiguous: r.subset_ambiguous,
         exceptions_total: r.exceptions_total,
         exceptions_by_kind: by_kind
             .into_iter()

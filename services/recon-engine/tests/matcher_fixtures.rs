@@ -3,30 +3,36 @@
 //! `ground_truth.csv`. Every injected anomaly must be found with the right ₹ amount, and
 //! nothing else may be raised.
 //!
-//! Fixtures: `uv run datagen --orders 600 --days 30 --seed 7 --malformed-rate 0.03
-//!            --out services/recon-engine/tests/fixtures/small`
+//! Fixtures:
+//! - `small`: `uv run datagen --orders 600 --days 30 --seed 7 --malformed-rate 0.03
+//!   --out services/recon-engine/tests/fixtures/small` (one batch a day; Week 1)
+//! - `sweeps`: `uv run datagen --orders 600 --days 30 --seed 7 --cycles-per-day 3
+//!   --sweep-rate 0.3 --utr-missing-rate 0.3 --malformed-rate 0
+//!   --out services/recon-engine/tests/fixtures/sweeps` (three batches a day, 6 sweeps; Week 3).
+//!   Its `payouts.csv` also checks every batch → bank pairing, including Stage 4 groupings.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use recon_engine::ingest::{bank, orders, settlements};
 use recon_engine::recon::model::{
-    BankRow, Exception, ExceptionKind, Input, Order, SettlementLine, TxnType,
+    BankRow, Exception, ExceptionKind, Input, Order, Output, SettlementLine, TxnType,
 };
 use recon_engine::recon::reconcile;
 use recon_engine::recon::rules::Tolerances;
 
-fn fixture(name: &str) -> Vec<u8> {
+fn fixture(set: &str, name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/small")
+        .join("tests/fixtures")
+        .join(set)
         .join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
 }
 
 /// The input the database would hand the matcher after importing the fixtures; ids are
 /// row positions.
-fn fixture_input() -> Input {
-    let orders = orders::parse(&fixture("orders.csv"))
+fn fixture_input(set: &str) -> Input {
+    let orders = orders::parse(&fixture(set, "orders.csv"))
         .unwrap()
         .rows
         .into_iter()
@@ -41,7 +47,7 @@ fn fixture_input() -> Input {
             refunded_paise: o.refunded_paise,
         })
         .collect();
-    let lines = settlements::parse(&fixture("settlements.csv"))
+    let lines = settlements::parse(&fixture(set, "settlements.csv"))
         .unwrap()
         .rows
         .into_iter()
@@ -67,7 +73,7 @@ fn fixture_input() -> Input {
             net_paise: s.net_paise,
         })
         .collect();
-    let bank_rows: Vec<BankRow> = bank::parse(&fixture("bank.csv"), "ACC-0001")
+    let bank_rows: Vec<BankRow> = bank::parse(&fixture(set, "bank.csv"), "ACC-0001")
         .unwrap()
         .rows
         .into_iter()
@@ -103,8 +109,8 @@ fn identity(kind: &str, payment_id: &str, txn_id: &str, settlement_id: &str, ban
     }
 }
 
-fn expected() -> BTreeSet<Finding> {
-    let bytes = fixture("ground_truth.csv");
+fn expected(set: &str) -> BTreeSet<Finding> {
+    let bytes = fixture(set, "ground_truth.csv");
     let mut reader = csv::Reader::from_reader(bytes.as_slice());
     reader
         .records()
@@ -149,12 +155,11 @@ fn found(exceptions: &[Exception]) -> BTreeSet<Finding> {
         .collect()
 }
 
-#[test]
-fn finds_exactly_the_injected_anomalies() {
-    let input = fixture_input();
+fn finds_exactly_the_injected_anomalies(set: &str) -> Output {
+    let input = fixture_input(set);
     let out = reconcile(&input, &Tolerances::default());
 
-    let expected = expected();
+    let expected = expected(set);
     let found = found(&out.exceptions);
     let missed: Vec<_> = expected.difference(&found).collect();
     let extra: Vec<_> = found.difference(&expected).collect();
@@ -172,5 +177,68 @@ fn finds_exactly_the_injected_anomalies() {
     assert_eq!(
         out.counts.orders_matched + out.counts.orders_unmatched,
         input.orders.len()
+    );
+    out
+}
+
+#[test]
+fn small_finds_exactly_the_injected_anomalies() {
+    finds_exactly_the_injected_anomalies("small");
+}
+
+#[test]
+fn sweeps_finds_exactly_the_injected_anomalies() {
+    let out = finds_exactly_the_injected_anomalies("sweeps");
+    assert_eq!(out.counts.subset_cap_exceeded, 0);
+    assert_eq!(out.counts.subset_ambiguous, 0);
+}
+
+/// A bank row as the answer key names it, and the batches it pays.
+type Grouping = (String, i64, String, Vec<String>);
+
+#[test]
+fn sweeps_reproduces_every_batch_to_bank_pairing() {
+    let input = fixture_input("sweeps");
+    let out = reconcile(&input, &Tolerances::default());
+
+    let bytes = fixture("sweeps", "payouts.csv");
+    let mut reader = csv::Reader::from_reader(bytes.as_slice());
+    let expected: BTreeSet<Grouping> = reader
+        .records()
+        .map(|r| r.unwrap())
+        .filter(|r| !r[3].is_empty()) // orphan credits pay nothing
+        .map(|r| {
+            let ids = r[3].split(';').map(str::to_owned).collect();
+            (r[0].to_owned(), r[1].parse().unwrap(), r[2].to_owned(), ids)
+        })
+        .collect();
+    assert!(expected.iter().any(|g| g.3.len() > 1), "fixture has sweeps");
+
+    let rows: BTreeMap<i64, &BankRow> = input.bank_rows.iter().map(|b| (b.id, b)).collect();
+    let mut paid: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for m in &out.batch_matches {
+        paid.entry(m.bank_transaction_id)
+            .or_default()
+            .push(m.settlement_id.clone());
+    }
+    let found: BTreeSet<Grouping> = paid
+        .into_iter()
+        .map(|(id, mut ids)| {
+            ids.sort();
+            let row = rows[&id];
+            (
+                row.value_date.to_string(),
+                row.amount_paise,
+                row.ref_no.clone().unwrap_or_default(),
+                ids,
+            )
+        })
+        .collect();
+    let missed: Vec<_> = expected.difference(&found).collect();
+    let extra: Vec<_> = found.difference(&expected).collect();
+    assert!(
+        missed.is_empty() && extra.is_empty(),
+        "missed: {missed:#?}
+extra: {extra:#?}"
     );
 }

@@ -1,0 +1,29 @@
+anomaly_id,anomaly_type,order_id,payment_id,txn_id,settlement_id,bank_ref,bank_date,delta_paise,detail
+A-000001,missing_settlement,ORD-0000231,pay_82c2c4ba0000e7,pay_82c2c4ba0000e7,,,,119600,paid order never settled by the gateway
+A-000002,missing_settlement,ORD-0000408,pay_c620f253000198,pay_c620f253000198,,,,631600,paid order never settled by the gateway
+A-000003,missing_settlement,ORD-0000100,pay_4a7d1dbc000064,pay_4a7d1dbc000064,,,,337000,paid order never settled by the gateway
+A-000004,excess_fee,ORD-0000547,pay_0e027248000223,pay_0e027248000223,setl_20261130_01,,,900,"charged 333 bps, contracted 190 bps"
+A-000005,delayed_settlement,ORD-0000474,pay_be0aca720001da,pay_be0aca720001da,setl_20261129_03,,,0,"settled T+5, contracted T+1"
+A-000006,delayed_settlement,ORD-0000559,pay_cfd6a7fc00022f,pay_cfd6a7fc00022f,setl_20261203_02,,,0,"settled T+5, contracted T+1"
+A-000007,delayed_settlement,ORD-0000081,pay_d6948ded000051,pay_d6948ded000051,setl_20261112_01,,,0,"settled T+7, contracted T+1"
+A-000008,partial_payment,ORD-0000523,pay_67300d2200020b,pay_67300d2200020b,setl_20261128_03,,,11700,settled 616.00 of order 733.00
+A-000009,partial_payment,ORD-0000582,pay_055b61a7000246,pay_055b61a7000246,setl_20261130_03,,,21400,settled 296.00 of order 510.00
+A-000010,partial_payment,ORD-0000173,pay_a3151d0c0000ad,pay_a3151d0c0000ad,setl_20261109_03,,,1500,settled 34.00 of order 49.00
+A-000011,batch_mismatch,,,,setl_20261119_02,DPGN261119964253,2026-11-19,4124,bank under-credited: 6742.59 for batch net 6783.83
+A-000012,batch_mismatch,,,,setl_20261130_02,DPGN261130921532,2026-11-30,4198,bank over-credited: 6889.63 for batch net 6847.65
+A-000013,batch_mismatch,,,,setl_20261125_03,,2026-11-25,1273,bank under-credited: 5139.91 for batch net 5152.64
+A-000014,batch_mismatch,,,,setl_20261125_01,DPGN261125880491,2026-11-25,3196,bank under-credited: 7713.78 for batch net 7745.74
+A-000015,batch_mismatch,,,,setl_20261110_01,,2026-11-10,4696,bank under-credited: 7611.83 for batch net 7658.79
+A-000016,batch_mismatch,,,,setl_20261105_02,DPGN261105360507,2026-11-05,2788,bank over-credited: 14798.79 for batch net 14770.91
+A-000017,batch_mismatch,,,,setl_20261126_01,DPGN261126251449,2026-11-26,7556,bank under-credited: 7910.89 for batch net 7986.45
+A-000018,batch_mismatch,,,,setl_20261201_01,,2026-12-01,3700,bank under-credited: 3742.87 for batch net 3779.87
+A-000019,batch_mismatch,,,,setl_20261128_02,DPGN261128362050,2026-11-28,4762,bank over-credited: 5370.23 for batch net 5322.61
+A-000020,orphan_bank_credit,,,,,DPGN261104945144,2026-11-04,295100,gateway-style credit with no settlement batch behind it
+A-000021,orphan_bank_credit,,,,,DPGN261123977929,2026-11-23,303200,gateway-style credit with no settlement batch behind it
+A-000022,orphan_bank_credit,,,,,,2026-11-08,664800,gateway-style credit with no settlement batch behind it
+A-000023,orphan_bank_credit,,,,,DPGN261108031895,2026-11-08,739400,gateway-style credit with no settlement batch behind it
+A-000024,orphan_bank_credit,,,,,DPGN261120271730,2026-11-20,220500,gateway-style credit with no settlement batch behind it
+A-000025,orphan_bank_credit,,,,,,2026-11-27,367100,gateway-style credit with no settlement batch behind it
+A-000026,orphan_bank_credit,,,,,DPGN261111056790,2026-11-11,615800,gateway-style credit with no settlement batch behind it
+A-000027,orphan_bank_credit,,,,,DPGN261105947110,2026-11-05,83600,gateway-style credit with no settlement batch behind it
+A-000028,orphan_bank_credit,,,,,DPGN261202248568,2026-12-02,251100,gateway-style credit with no settlement batch behind it

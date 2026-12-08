@@ -8,7 +8,9 @@
 //!    refunds: more refunded than the order says → duplicate refund;
 //! 3. fee check on every payment line;
 //! 2. settlement batches ↔ bank rows: by UTR, then exact amount in a date window, then a
-//!    tolerance pass that only accepts a mutually unique candidate.
+//!    tolerance pass that only accepts a mutually unique candidate;
+//! 4. many-to-one: a leftover no-UTR bank row that pays several leftover batches, found by
+//!    day totals, then by an exact subset-sum that must have exactly one solution.
 //!
 //! (Stage numbers follow BUILD_PLAN.md; the fee check runs before batch matching here
 //! because it only needs the lines.)
@@ -22,8 +24,10 @@ use super::model::{
     OrderMatchMethod, Output, SettlementLine, TxnType,
 };
 use super::rules::{
-    GATEWAY_NARRATION_MARKER, MAX_SETTLEMENT_LAG_DAYS, Tolerances, fee_for, mdr_bps,
+    GATEWAY_NARRATION_MARKER, MAX_SETTLEMENT_LAG_DAYS, MAX_SUBSET_CANDIDATES, Tolerances, fee_for,
+    mdr_bps,
 };
+use super::subset::{SubsetSearch, find_unique_subset};
 use crate::money::format_rupees;
 
 pub fn reconcile(input: &Input, tol: &Tolerances) -> Output {
@@ -395,6 +399,15 @@ fn match_batches(
         }
     }
 
+    let notes = match_many_to_one(
+        &batches,
+        &rows,
+        &mut row_used,
+        &mut batch_row,
+        &in_window,
+        out,
+    );
+
     // Results.
     for (bi, batch) in batches.iter().enumerate() {
         let Some((ri, method)) = batch_row[bi] else {
@@ -422,7 +435,12 @@ fn match_batches(
             batch_net_paise: batch.net_paise,
             bank_amount_paise: row.amount_paise,
         });
-        let diff = row.amount_paise - batch.net_paise;
+        // A many-to-one match is exact by construction: the row equals the sum of its batches.
+        let diff = if method.is_many_to_one() {
+            0
+        } else {
+            row.amount_paise - batch.net_paise
+        };
         if diff != 0 {
             let mut e = Exception::new(
                 ExceptionKind::BatchMismatch,
@@ -446,23 +464,144 @@ fn match_batches(
             continue;
         }
         out.counts.bank_rows_unmatched += 1;
+        let mut detail = format!(
+            "gateway {} of {} on {} matches no settlement batch",
+            if row.amount_paise > 0 {
+                "credit"
+            } else {
+                "debit"
+            },
+            rupees(row.amount_paise.abs()),
+            row.value_date
+        );
+        if let Some(note) = notes.get(&ri) {
+            detail.push_str(note);
+        }
         let mut e = Exception::new(
             ExceptionKind::OrphanBankCredit,
             &hex(&row.fingerprint),
             row.amount_paise.abs(),
-            format!(
-                "gateway {} of {} on {} matches no settlement batch",
-                if row.amount_paise > 0 {
-                    "credit"
-                } else {
-                    "debit"
-                },
-                rupees(row.amount_paise.abs()),
-                row.value_date
-            ),
+            detail,
         );
         set_bank_refs(&mut e, row);
         exceptions.push(e);
+    }
+}
+
+/// Stage 4: a bank row with no UTR that pays several batches at once (a "sweep").
+///
+/// Rows are taken in (value_date, id) order and each one only sees batches no earlier row
+/// has taken, so the result can depend on that order; DOCUMENTATION §7.3 explains why that
+/// is acceptable. For each leftover no-UTR row, the candidates are the leftover batches in
+/// its window with the same sign:
+/// 1. day total: if the candidates of exactly one settlement day (at least two batches)
+///    add up to the row, it pays that whole day;
+/// 2. subset-sum: otherwise, if there are at most `MAX_SUBSET_CANDIDATES`, it pays the
+///    subset that adds up to it, but only if exactly one subset does.
+///
+/// Returns a note per row that was looked at and left unmatched for a reason a reviewer
+/// should see (too many candidates, or more than one answer).
+fn match_many_to_one(
+    batches: &[Batch],
+    rows: &[&BankRow],
+    row_used: &mut [bool],
+    batch_row: &mut [Option<(usize, BatchMatchMethod)>],
+    in_window: &impl Fn(&Batch, &BankRow) -> bool,
+    out: &mut Output,
+) -> HashMap<usize, String> {
+    let mut notes = HashMap::new();
+    for (ri, row) in rows.iter().enumerate() {
+        if row_used[ri] || row.ref_no.is_some() || row.amount_paise == 0 {
+            continue;
+        }
+        // `batches` is sorted by (settled_on, settlement_id), so candidates are too.
+        let candidates: Vec<usize> = (0..batches.len())
+            .filter(|&bi| {
+                batch_row[bi].is_none()
+                    && in_window(&batches[bi], row)
+                    && batches[bi].net_paise.signum() == row.amount_paise.signum()
+            })
+            .collect();
+        if candidates.len() < 2 {
+            continue;
+        }
+
+        // 1. Day totals.
+        let mut by_day: BTreeMap<NaiveDate, (i64, Vec<usize>)> = BTreeMap::new();
+        for &bi in &candidates {
+            let day = by_day.entry(batches[bi].settled_on).or_default();
+            day.0 += batches[bi].net_paise;
+            day.1.push(bi);
+        }
+        let mut full_days = by_day
+            .into_values()
+            .filter(|(sum, members)| members.len() >= 2 && *sum == row.amount_paise);
+        if let (Some((_, members)), None) = (full_days.next(), full_days.next()) {
+            assign(
+                &members,
+                ri,
+                BatchMatchMethod::DayTotal,
+                row_used,
+                batch_row,
+            );
+            continue;
+        }
+
+        // 2. Subset-sum over all candidates in the window.
+        if candidates.len() > MAX_SUBSET_CANDIDATES {
+            out.counts.subset_cap_exceeded += 1;
+            notes.insert(
+                ri,
+                format!(
+                    " (many-to-one search skipped: {} candidate batches, limit {MAX_SUBSET_CANDIDATES})",
+                    candidates.len()
+                ),
+            );
+            continue;
+        }
+        let amounts: Vec<i64> = candidates.iter().map(|&bi| batches[bi].net_paise).collect();
+        match find_unique_subset(&amounts, row.amount_paise) {
+            SubsetSearch::Unique(mask) => {
+                let members: Vec<usize> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, &bi)| bi)
+                    .collect();
+                assign(
+                    &members,
+                    ri,
+                    BatchMatchMethod::SubsetSum,
+                    row_used,
+                    batch_row,
+                );
+            }
+            SubsetSearch::Ambiguous => {
+                out.counts.subset_ambiguous += 1;
+                notes.insert(
+                    ri,
+                    format!(
+                        " (more than one set of the {} candidate batches adds up to it)",
+                        candidates.len()
+                    ),
+                );
+            }
+            SubsetSearch::NoSolution => {}
+        }
+    }
+    notes
+}
+
+fn assign(
+    members: &[usize],
+    ri: usize,
+    method: BatchMatchMethod,
+    row_used: &mut [bool],
+    batch_row: &mut [Option<(usize, BatchMatchMethod)>],
+) {
+    row_used[ri] = true;
+    for &bi in members {
+        batch_row[bi] = Some((ri, method));
     }
 }
 
@@ -563,6 +702,14 @@ mod tests {
                 amount_paise: amount,
                 fingerprint: [id as u8; 32],
             });
+        }
+
+        /// Order `n` paid by UPI (no fee, so net = gross) on its own batch `sid`.
+        fn batch(&mut self, n: i64, net: i64, settled: u32, sid: &str) {
+            self.order(n, net, "upi", settled - 1);
+            let l = self.pay(n, net, "upi", settled);
+            self.lines[l].settlement_id = sid.into();
+            self.lines[l].settlement_utr = Some(format!("UTR-{sid}"));
         }
 
         /// One gateway bank row per batch, equal to its net, carrying the batch UTR.
@@ -868,6 +1015,147 @@ mod tests {
                 .iter()
                 .any(|m| m.bank_amount_paise == -50_000)
         );
+    }
+
+    fn methods(out: &Output) -> Vec<(String, BatchMatchMethod, i64)> {
+        out.batch_matches
+            .iter()
+            .map(|m| (m.settlement_id.clone(), m.method, m.bank_amount_paise))
+            .collect()
+    }
+
+    #[test]
+    fn a_sweep_of_one_whole_day_matches_by_day_total() {
+        let mut w = World::default();
+        w.batch(1, 10_000, 4, "setl_4a");
+        w.batch(2, 20_000, 4, "setl_4b");
+        w.batch(3, 30_000, 4, "setl_4c");
+        w.bank(5, None, 60_000, GATEWAY);
+        let out = w.run(10);
+        assert_eq!(kinds(&out), vec![]);
+        let day_total = BatchMatchMethod::DayTotal;
+        assert_eq!(
+            methods(&out),
+            vec![
+                ("setl_4a".into(), day_total, 60_000),
+                ("setl_4b".into(), day_total, 60_000),
+                ("setl_4c".into(), day_total, 60_000),
+            ]
+        );
+        assert_eq!(out.counts.batches_matched, 3);
+        assert_eq!(out.counts.bank_rows_unmatched, 0);
+    }
+
+    #[test]
+    fn a_sweep_of_three_out_of_five_batches_matches_by_subset_sum() {
+        let mut w = World::default();
+        w.batch(1, 11_000, 3, "setl_3a");
+        w.batch(2, 23_000, 3, "setl_3b");
+        w.batch(3, 37_000, 4, "setl_4a");
+        w.batch(4, 41_000, 4, "setl_4b");
+        w.batch(5, 59_000, 4, "setl_4c");
+        // 11,000 + 37,000 + 59,000 is the only subset that adds up to 1,07,000.
+        w.bank(5, None, 107_000, GATEWAY);
+        let out = w.run(10);
+        let subset = BatchMatchMethod::SubsetSum;
+        assert_eq!(
+            methods(&out),
+            vec![
+                ("setl_3a".into(), subset, 107_000),
+                ("setl_4a".into(), subset, 107_000),
+                ("setl_4c".into(), subset, 107_000),
+            ]
+        );
+        // The two batches it didn't pay are still missing; the row itself is explained.
+        assert_eq!(
+            kinds(&out),
+            vec![
+                (
+                    ExceptionKind::MissingPayout,
+                    "missing_payout:setl_3b".into(),
+                    23_000
+                ),
+                (
+                    ExceptionKind::MissingPayout,
+                    "missing_payout:setl_4b".into(),
+                    41_000
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_subsets_that_fit_leave_everything_unmatched() {
+        let mut w = World::default();
+        // Both days add up to 5,00,000 (and so do 1 + 4 and 2 + 3 across days).
+        w.batch(1, 100_000, 3, "setl_3a");
+        w.batch(2, 400_000, 3, "setl_3b");
+        w.batch(3, 200_000, 4, "setl_4a");
+        w.batch(4, 300_000, 4, "setl_4b");
+        w.bank(5, None, 500_000, GATEWAY);
+        let out = w.run(10);
+        assert!(out.batch_matches.is_empty());
+        assert_eq!(out.counts.subset_ambiguous, 1);
+        let orphan = out
+            .exceptions
+            .iter()
+            .find(|e| e.kind == ExceptionKind::OrphanBankCredit)
+            .unwrap();
+        assert!(
+            orphan
+                .detail
+                .contains("more than one set of the 4 candidate batches")
+        );
+        assert_eq!(out.counts.batches_unmatched, 4);
+    }
+
+    #[test]
+    fn over_the_cap_only_a_day_total_can_match() {
+        let mut w = World::default();
+        let n = MAX_SUBSET_CANDIDATES as i64 + 1;
+        for i in 1..=n {
+            w.batch(i, 1_000 * i, 3, &format!("setl_3_{i:02}"));
+        }
+        let day_sum = (1..=n).map(|i| 1_000 * i).sum::<i64>();
+
+        // A row equal to the day total is still matched: no subset search needed.
+        w.bank(4, None, day_sum, GATEWAY);
+        let out = w.run(10);
+        assert_eq!(out.counts.batches_matched, n as usize);
+        assert_eq!(out.counts.subset_cap_exceeded, 0);
+
+        // Any other sum would need the subset search over 31 candidates: skipped.
+        w.bank.clear();
+        w.bank(4, None, 50_500, GATEWAY); // equal to no single batch, nor within 1% of one
+        let out = w.run(10);
+        assert!(out.batch_matches.is_empty());
+        assert_eq!(out.counts.subset_cap_exceeded, 1);
+        assert!(
+            out.exceptions
+                .iter()
+                .any(|e| e.kind == ExceptionKind::OrphanBankCredit
+                    && e.detail.contains("31 candidate batches, limit 30"))
+        );
+    }
+
+    #[test]
+    fn a_sweep_and_an_orphan_on_the_same_day() {
+        let mut w = World::default();
+        w.batch(1, 15_000, 3, "setl_3a");
+        w.batch(2, 25_000, 3, "setl_3b");
+        w.bank(4, None, 12_345, GATEWAY); // orphan, looked at first (lower id)
+        w.bank(4, None, 40_000, GATEWAY); // pays both batches
+        let out = w.run(10);
+        assert_eq!(
+            methods(&out),
+            vec![
+                ("setl_3a".into(), BatchMatchMethod::DayTotal, 40_000),
+                ("setl_3b".into(), BatchMatchMethod::DayTotal, 40_000),
+            ]
+        );
+        let found: Vec<_> = kinds(&out).into_iter().map(|k| (k.0, k.2)).collect();
+        assert_eq!(found, vec![(ExceptionKind::OrphanBankCredit, 12_345)]);
+        assert_eq!(out.counts.subset_ambiguous, 0);
     }
 
     #[test]

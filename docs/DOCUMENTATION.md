@@ -71,6 +71,7 @@ Week 2:
 Week 3:
 
 - Generator: several payout cycles per day (`--cycles-per-day`) and multi-batch "sweep" credits without a UTR (`--sweep-rate`), with `payouts.csv` as the answer key for which batches each bank row pays ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
+- Many-to-one matching (Stage 4): a bank credit without a UTR that pays several settlement batches is matched by day totals, then by an exact subset-sum that must have exactly one solution ([§7.3](#73-many-to-one-settlement-matching)).
 
 ## 4. Architecture
 
@@ -237,7 +238,9 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 | `imports_account_ref_only_for_bank` | bank imports have an account; others don't |
 | `imports_counts_add_up` | inserted + duplicate + rejected = total |
 | `order_settlement_matches_run_order_key`, `…_run_line_key` | within a run, each order and each settlement line is matched at most once |
-| `batch_bank_matches_run_settlement_key`, `…_run_bank_row_key` | within a run, each batch and each bank row is matched at most once |
+| `batch_bank_matches_run_settlement_key` | within a run, each batch is matched at most once |
+| `batch_bank_matches_run_bank_row_single_key` (partial unique index, `WHERE method IN ('utr','amount_window','amount_tolerance')`) | within a run, a bank row pays at most one batch through the one-to-one methods. Only the many-to-one methods (`day_total`, `subset_sum`, §7.3) may repeat a row: a sweep is one row paying several batches. Replaced the Week 2 `…_run_bank_row_key` constraint (migration `20261208100000_many_to_one.sql`). |
+| `batch_bank_matches_method_check` | `method` is one of `utr`, `amount_window`, `amount_tolerance`, `day_total`, `subset_sum` |
 | `exceptions_run_key` | `exception_key` is unique within a run |
 | `exceptions_delta_paise_check` | `delta_paise ≥ 0` (the direction is in `detail`) |
 | `recon_runs_finished_when_done`, `recon_runs_error_only_when_failed` | `finished_at` is set exactly when the run is no longer running; only failed runs carry an error |
@@ -329,7 +332,7 @@ SHA-256(file) → already imported? → return the original import (duplicate_fi
 
 ### 7.2 Matching engine
 
-Code: `services/recon-engine/src/recon/` (`matcher.rs`, `rules.rs`, `model.rs`).
+Code: `services/recon-engine/src/recon/` (`matcher.rs`, `rules.rs`, `model.rs`, `subset.rs`).
 
 `reconcile(input, tolerances) -> output` is a **pure function** (decision 12): rows in, matches and exceptions out. It does no I/O and reads no clock, and it never depends on HashMap iteration order, so the same input always gives the same output (tested by reversing the input). The database is read once per run, and the results are written in batches.
 
@@ -358,22 +361,62 @@ An order that is unmatched but not yet past T+3 is counted (`orders_unmatched`) 
 | B: exact amount | bank row has **no** UTR, `value_date` in `[settled_on, settled_on + 2]`, amount = batch net | nearest date, then lowest id |
 | C: tolerance | no UTR, same window, \|amount − net\| ≤ max(1% of \|net\|, ₹1), same sign; raises `batch_mismatch` | accepted **only if** the batch has exactly one candidate *and* that row has exactly one candidate batch; otherwise both stay unmatched (decision 14) |
 
+**Stage 4: many-to-one** (§7.3) then looks at the no-UTR rows still unmatched, for credits that pay several batches at once.
+
 Leftovers: an unmatched gateway bank row is an `orphan_bank_credit` (Δ = amount), and an unmatched batch is a `missing_payout` (Δ = |net|). A row that *has* a UTR matching no batch is never used by passes B or C: a reference pointing nowhere is unexplained money, not a fallback candidate.
 
 **Complexity** (n orders and lines, b batches, r gateway bank rows):
 - stage 1, refunds and the fee check are O(n) hash lookups, plus O(n log n) to sort for determinism;
 - pass A is O(b + r);
-- passes B and C are O(b × r) scans. This is fine at one batch per day (≈ 36 batches for 100k orders over 30 days); an interval index would replace it if batches per day grew.
+- passes B and C are O(b × r) scans. This is fine at a few batches per day (≈ 36 batches for 100k orders over 30 days at one a day); an interval index would replace it if batches per day grew a lot;
+- Stage 4 is O(r × b) to find candidates, plus O(2^(k/2) · k) per row for the subset search over its k ≤ 30 candidates (§7.3).
 - Memory: the whole run's input is in memory (decision 12).
 
 **Tests:**
 - `matcher.rs` unit tests: one or more per exception kind and per pass, including an ambiguous no-UTR case that must stay unmatched;
-- `tests/matcher_props.rs` (proptest): consistent random data raises nothing; on damaged data, nothing is matched twice, deltas are ≥ 0, and the counts add up;
-- `tests/matcher_fixtures.rs`: on the committed generator fixtures, the exceptions equal `ground_truth.csv` exactly, ₹ amounts included.
+- `tests/matcher_props.rs` (proptest): consistent random data raises nothing; on damaged data, nothing is matched twice (a bank row pays several batches only through Stage 4, and then exactly their sum), deltas are ≥ 0, and the counts add up; Stage 4 properties in §7.3;
+- `tests/matcher_fixtures.rs`: on both committed generator fixtures (`small`, and `sweeps` with 3 cycles a day and 6 sweeps), the exceptions equal `ground_truth.csv` exactly, ₹ amounts included. On `sweeps`, every batch → bank pairing also equals `payouts.csv`.
 
 ### 7.3 Many-to-one settlement matching
 
-<!-- TODO: Problem statement (one bank credit = several settlements, no UTR), algorithm (day-batch totals first, then bounded subset-sum / meet-in-the-middle), caps and why, complexity, a worked example. -->
+Code: `recon/matcher.rs` (`match_many_to_one`), `recon/subset.rs`. Decision 18.
+
+**Problem.** A gateway sometimes pays several settlement batches with one bank credit (a "sweep"): two payout cycles that fell on a bank holiday, or a held payout released with the next one. If the credit carries no UTR, nothing in the bank row says which batches it pays; only its amount and date do. Stages 2A–C are one-to-one, so without Stage 4 a sweep shows up as one `orphan_bank_credit` plus a `missing_payout` per batch it paid: false alarms, with real money at stake in each.
+
+**Input to Stage 4:** the gateway rows still unmatched after pass C that have **no UTR** (a row whose UTR matches no batch is unexplained money, as in Stage 2), and the batches still unmatched.
+
+**Algorithm.** Rows are taken in (`value_date`, id) order. For each row, the **candidates** are the leftover batches with `settled_on` in `[value_date − 2, value_date]` and the same sign as the row, sorted by (`settled_on`, `settlement_id`). With fewer than 2 candidates there is nothing to do.
+1. **Day totals.** Group the candidates by `settled_on`. If exactly one day has at least two batches whose nets add up to the row, the row pays that whole day (`day_total`). This is the common real case (a day's cycles paid together) and costs O(k), so it also works above the cap.
+2. **Subset-sum.** Otherwise, if there are more than **30** candidates, the row stays unmatched and `subset_cap_exceeded` is counted. If not, a **meet-in-the-middle** search finds the subsets of candidates whose nets add up to the row exactly:
+   - split the candidates into two halves and list every subset sum of each half (2^(k/2) sums each, with a bitmask of members);
+   - sort one list; for every sum *s* in the other, binary-search for `amount − s`;
+   - stop as soon as a second solution is found.
+
+   **Exactly one** subset → matched (`subset_sum`). **Two or more** → unmatched and `subset_ambiguous` is counted: the bank row can't tell us which batches it paid, so a person must decide. **None** → unmatched.
+3. A matched row and its batches are removed from the pool before the next row.
+
+Matches are **exact only**: a many-to-one match never raises `batch_mismatch`. A tolerance on top of a subset search would find "solutions" almost everywhere. An unmatched row keeps its `orphan_bank_credit` exception, and its `detail` says when the cap or an ambiguity was the reason.
+
+**Why the cap is 30 and the search is meet-in-the-middle.** Plain enumeration of k candidates is 2^k subsets: at 30 that's about 10⁹ per bank row. Meet-in-the-middle is O(2^(k/2) · k): at 30, two lists of 32,768 sums each, sorted. Above 30 the lists double with every extra candidate, and so does the chance of several exact solutions, which would only end as "ambiguous" anyway. With 3 payout cycles a day and a 3-day window, a row normally has fewer than 10 candidates, so the cap is a safety limit, not a working constraint. A unique-solution answer is worth more than a fast guess: ambiguity becomes an exception, never a match (the same rule as pass C, decision 14).
+
+**Order dependence (accepted).** Because rows are processed one after another and take their batches away, the result could in principle depend on the order of rows. The order is fixed (`value_date`, id), so runs stay deterministic. Two sweeps could only compete for the same batch if both have an exact solution that uses it, which on real amounts in paise is rare. Searching for a globally consistent assignment would make this NP-hard across rows, for no measured benefit.
+
+**Worked example** (unit test `a_sweep_of_three_out_of_five_batches_matches_by_subset_sum`). Leftover batches: `setl_3a` ₹110, `setl_3b` ₹230 (both settled on day 3); `setl_4a` ₹370, `setl_4b` ₹410, `setl_4c` ₹590 (day 4). A no-UTR credit of ₹1,070 arrives on day 5.
+- Day totals: day 3 = ₹340, day 4 = ₹1,370. Neither is ₹1,070.
+- Subset-sum over 5 candidates: halves {110, 230} and {370, 410, 590}. The left sums are 0, 110, 230, 340. For the right sum 960 (370 + 590), the search needs 110 → found. No other combination gives ₹1,070.
+- Result: `setl_3a`, `setl_4a` and `setl_4c` are matched to the credit (`subset_sum`), and `setl_3b` and `setl_4b` stay `missing_payout`.
+
+If the same credit could be made in two ways, for example batches ₹1,000 + ₹4,000 on day 3 and ₹2,000 + ₹3,000 on day 4 against a ₹5,000 credit, both day totals fit and the subset search finds two answers. Nothing is matched, and the credit's exception says "more than one set of the 4 candidate batches adds up to it" (test `two_subsets_that_fit_leave_everything_unmatched`).
+
+**Run counters.** `subset_cap_exceeded` and `subset_ambiguous` are stored on `recon_runs` and returned by `GET /recon-runs/{id}`, so a rising count shows up without reading every exception.
+
+**Tests:**
+- `subset.rs`: unique, ambiguous (including two equal amounts), no solution, the full cap of 30;
+- `matcher.rs`: a whole-day sweep (`day_total`), 3 of 5 batches (`subset_sum`), two fitting subsets (unmatched), over the cap (only a day total can match), a sweep and an orphan on the same day;
+- proptests: meet-in-the-middle agrees with plain enumeration of every subset for up to 12 items (positive and negative amounts, so many collisions); a random 2–3 batch sweep is always found when no single batch explains it;
+- `tests/matcher_fixtures.rs` on the `sweeps` fixture: exceptions equal `ground_truth.csv`, and every batch → bank pairing equals `payouts.csv`;
+- `tests/recon_runs.rs`: the `sweeps` fixture through the API stores one `batch_bank_matches` row per swept batch;
+- `tests/schema.rs`: a bank row may repeat only for the many-to-one methods.
 
 ### 7.4 Fee validation
 
@@ -533,6 +576,8 @@ Real response from the 100k benchmark (run 6, 2026-12-07):
 
 `started_at` is when the run row was created (after loading); `finished_at` is when the results were committed (`clock_timestamp()`). `elapsed_ms` covers load, match and write, measured by the server.
 
+Since Week 3 the summary also has `subset_cap_exceeded` and `subset_ambiguous`: Stage 4 rows left unmatched because of the 30-candidate cap or because more than one set of batches fits (§7.3). The run above predates them.
+
 **`GET /recon-runs/{id}/exceptions`** pages with a keyset cursor: pass the previous page's `next_after_id` as `after_id` (`null` on the last page). Unlike `OFFSET`, a deep page costs the same as the first. Each exception has `id, kind, severity, delta_paise, exception_key, order_ref, payment_id, txn_id, settlement_id, bank_transaction_id, bank_ref, bank_date, detail` (§7.5).
 
 ```sh
@@ -631,7 +676,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
   - byte-identical output for the same seed;
   - exact anomaly counts and a matching ground truth;
   - malformed lines that match `malformed.csv`.
-- **Matcher (Rust, no database):** unit tests per exception kind and per matching pass, two proptests (`tests/matcher_props.rs`) and a fixture test reproducing `ground_truth.csv` exactly (`tests/matcher_fixtures.rs`). See §7.2.
+- **Matcher (Rust, no database):** unit tests per exception kind and per matching pass, four proptests (`tests/matcher_props.rs`, including meet-in-the-middle vs brute force) and fixture tests reproducing `ground_truth.csv` exactly on two fixture sets, plus `payouts.csv` groupings on `sweeps` (`tests/matcher_fixtures.rs`). See §7.2 and §7.3.
 - **Runs API (Rust):** `tests/recon_runs.rs` imports the fixtures through the router, runs a reconciliation and checks the counts per kind, stable exception keys across runs, paging, `as_of` and the error statuses.
 - **Eval (Python):** `tools/eval/tests` checks the scoring rules (TP/FP/FN, wrong kind, duplicate exceptions, n/a cases).
 - **End-to-end accuracy in CI:** the `eval` job builds the API, runs `scripts/eval_smoke.sh` against a fresh Postgres and puts the precision/recall table in the job summary. It fails on errors, not on scores (no threshold yet).
@@ -802,6 +847,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 15 | Eval reads exceptions through the API (`GET /recon-runs/{id}/exceptions`); runs are synchronous in week 2 | Eval queries Postgres directly; a CLI that writes a CSV | The eval depends only on the public contract, not the schema, and exercises the same API weeks 3–5 build on. | 2026-12-07 |
 | 16 | Defaults: fee tolerance 1 paisa; `missing_settlement` only once `business_date + 3 ≤ as_of` (default `as_of` = latest bank date); severity high ≥ ₹10,000, medium ≥ ₹500 or unexplained money | Zero tolerance; no `as_of` cut-off | A cut-off prevents false "missing" reports for orders still inside their settlement window; a 1-paisa tolerance absorbs rounding differences but can't hide the smallest real overcharge (24 paise). | 2026-12-07 |
 | 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. | 2026-12-07 |
+| 18 | Many-to-one (Stage 4): day totals first, then an exact meet-in-the-middle subset-sum over the leftover batches in the window, capped at 30 candidates, accepted only with exactly one solution | Day totals only; greedy accumulation by date; integer programming / a global assignment over all rows | Day totals catch the common case cheaply; the subset search catches sweeps that span days or skip a cycle. Requiring a unique exact solution keeps the "never guess" rule of decision 14. MITM makes 30 candidates cost 2 × 2^15 sums instead of 2^30. A global assignment is NP-hard and buys nothing measurable over a fixed processing order. The generator gained payout cycles and sweeps, with `payouts.csv` as the answer key, to test it. | 2026-12-08 |
 
 ## 15. Security and privacy
 
@@ -819,7 +865,9 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
 - **Contract rates are constants** mirrored between `tools/datagen` and `recon/rules.rs`; a per-merchant contracts table would replace both.
 - **`duplicate_refund` trusts the orders export:** a genuine refund newer than the export looks like a duplicate.
-- **Stage 2 fallback is O(batches × bank rows)**; fine at one batch per day, needs an interval index if that grows.
+- **Stage 2 fallback is O(batches × bank rows)**; fine at a few batches per day, needs an interval index if that grows a lot.
+- **Stage 4 is exact and sequential:** a sweep that also has a mismatch is not found (it stays an orphan plus missing payouts); rows are processed in date order, so two sweeps competing for one batch would be settled by that order rather than globally; a row with more than 30 candidate batches is only tried against day totals.
+- **The database enforces "one row, one batch" only for the one-to-one methods** (partial unique index). That a row used by Stage 4 is not also used by a one-to-one method is guaranteed by the matcher, not by a constraint.
 
 ## 17. Glossary
 

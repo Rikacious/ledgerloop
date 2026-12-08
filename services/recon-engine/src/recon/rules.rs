@@ -40,6 +40,11 @@ pub fn fee_for(gross_paise: i64, mdr_bps: i64) -> (i64, i64) {
     (fee, gst)
 }
 
+/// Stage 4 (DOCUMENTATION §7.3): the subset search gives up on a bank row with more
+/// candidate batches than this. Meet-in-the-middle at 30 items enumerates 2 × 2^15 sums;
+/// with 3 payout cycles a day and a 3-day window a row normally has under 10 candidates.
+pub const MAX_SUBSET_CANDIDATES: usize = 30;
+
 /// How strict the matcher is. Defaults are documented in DOCUMENTATION §7.2 / §7.4.
 #[derive(Debug, Clone)]
 pub struct Tolerances {

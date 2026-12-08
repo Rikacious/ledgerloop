@@ -16,16 +16,21 @@ use tower::ServiceExt;
 
 const BOUNDARY: &str = "ledgerloop-test-boundary";
 
-fn fixture(name: &str) -> Vec<u8> {
+fn fixture_in(set: &str, name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/small")
+        .join("tests/fixtures")
+        .join(set)
         .join(name);
     std::fs::read(path).unwrap()
 }
 
 /// Anomaly counts per type in the fixture's `ground_truth.csv`.
 fn truth_counts() -> BTreeMap<String, i64> {
-    let bytes = fixture("ground_truth.csv");
+    truth_counts_in("small")
+}
+
+fn truth_counts_in(set: &str) -> BTreeMap<String, i64> {
+    let bytes = fixture_in(set, "ground_truth.csv");
     let mut reader = csv::Reader::from_reader(bytes.as_slice());
     let mut counts = BTreeMap::new();
     for r in reader.records() {
@@ -43,7 +48,7 @@ async fn send(router: Router, request: Request<Body>) -> (StatusCode, Value) {
     (status, json)
 }
 
-async fn upload(pool: &PgPool, kind: &str, file: &str, account: Option<&str>) {
+async fn upload(pool: &PgPool, set: &str, kind: &str, file: &str, account: Option<&str>) {
     let mut body = Vec::new();
     let mut part = |name: &str, value: &str| {
         body.extend_from_slice(
@@ -63,7 +68,7 @@ async fn upload(pool: &PgPool, kind: &str, file: &str, account: Option<&str>) {
         )
         .as_bytes(),
     );
-    body.extend_from_slice(&fixture(file));
+    body.extend_from_slice(&fixture_in(set, file));
     body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
     let request = Request::post("/imports")
         .header(
@@ -77,9 +82,13 @@ async fn upload(pool: &PgPool, kind: &str, file: &str, account: Option<&str>) {
 }
 
 async fn import_fixtures(pool: &PgPool) {
-    upload(pool, "orders", "orders.csv", None).await;
-    upload(pool, "settlements", "settlements.csv", None).await;
-    upload(pool, "bank", "bank.csv", Some("ACC-0001")).await;
+    import_set(pool, "small").await;
+}
+
+async fn import_set(pool: &PgPool, set: &str) {
+    upload(pool, set, "orders", "orders.csv", None).await;
+    upload(pool, set, "settlements", "settlements.csv", None).await;
+    upload(pool, set, "bank", "bank.csv", Some("ACC-0001")).await;
 }
 
 async fn post_run(pool: &PgPool, body: &'static str) -> (StatusCode, Value) {
@@ -150,6 +159,40 @@ async fn run_on_the_fixtures_finds_the_injected_anomalies(pool: PgPool) {
     let (status, again) = get(&pool, &format!("/recon-runs/{}", run["id"])).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["exceptions_by_kind"], run["exceptions_by_kind"]);
+}
+
+#[sqlx::test]
+async fn sweeps_are_stored_as_many_to_one_matches(pool: PgPool) {
+    import_set(&pool, "sweeps").await;
+    let (status, run) = post_run(&pool, "").await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], "succeeded");
+    let by_kind: BTreeMap<String, i64> = run["exceptions_by_kind"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v["count"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(by_kind, truth_counts_in("sweeps"));
+    assert_eq!(run["subset_cap_exceeded"], 0);
+    assert_eq!(run["subset_ambiguous"], 0);
+
+    // The answer key's sweeps: (number of bank rows, number of batches they pay).
+    let bytes = fixture_in("sweeps", "payouts.csv");
+    let mut reader = csv::Reader::from_reader(bytes.as_slice());
+    let sizes: Vec<i64> = reader
+        .records()
+        .map(|r| r.unwrap()[3].split(';').count() as i64)
+        .filter(|&n| n > 1)
+        .collect();
+    let (rows, batches): (i64, i64) = sqlx::query_as(
+        "SELECT count(DISTINCT bank_transaction_id), count(*) FROM batch_bank_matches
+         WHERE method IN ('day_total', 'subset_sum')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, batches), (sizes.len() as i64, sizes.iter().sum()));
 }
 
 #[sqlx::test]

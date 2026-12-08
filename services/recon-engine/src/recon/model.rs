@@ -75,6 +75,28 @@ pub enum BatchMatchMethod {
     Utr,
     AmountWindow,
     AmountTolerance,
+    /// Stage 4: one bank credit pays every leftover batch of one settlement day.
+    DayTotal,
+    /// Stage 4: one bank credit pays the only subset of leftover batches that adds up to it.
+    SubsetSum,
+}
+
+impl BatchMatchMethod {
+    /// The name used in the database and the API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Utr => "utr",
+            Self::AmountWindow => "amount_window",
+            Self::AmountTolerance => "amount_tolerance",
+            Self::DayTotal => "day_total",
+            Self::SubsetSum => "subset_sum",
+        }
+    }
+
+    /// True for the Stage 4 methods, where one bank row pays several batches.
+    pub fn is_many_to_one(self) -> bool {
+        matches!(self, Self::DayTotal | Self::SubsetSum)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +112,7 @@ pub struct BatchMatch {
     pub bank_transaction_id: i64,
     pub method: BatchMatchMethod,
     pub batch_net_paise: i64,
+    /// The whole bank row's amount; for a many-to-one match, the sum of all its batches.
     pub bank_amount_paise: i64,
 }
 
@@ -234,6 +257,11 @@ pub struct Counts {
     pub batches_matched: usize,
     pub batches_unmatched: usize,
     pub bank_rows_unmatched: usize,
+    /// Stage 4: rows left unmatched because more batches were in their window than the
+    /// subset search allows (`MAX_SUBSET_CANDIDATES`).
+    pub subset_cap_exceeded: usize,
+    /// Stage 4: rows left unmatched because two or more subsets added up to them.
+    pub subset_ambiguous: usize,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -3,16 +3,22 @@
 //! 1. Consistent data (every order settled with the contract fee, every batch paid out
 //!    exactly, with or without a UTR) raises no exceptions and matches everything.
 //! 2. On damaged data (lines dropped, amounts changed, UTRs removed, stray bank rows) the
-//!    structural invariants still hold: nothing is matched twice, every delta is >= 0,
-//!    and the counts add up.
+//!    structural invariants still hold: nothing is matched twice (a bank row pays several
+//!    batches only through Stage 4, and then exactly their sum), every delta is >= 0, and
+//!    the counts add up.
+//! 3. Stage 4: a no-UTR credit paying 2-3 batches is found whenever nothing else explains it.
+//! 4. The meet-in-the-middle subset search agrees with plain enumeration.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Days, NaiveDate, TimeZone, Utc};
 use proptest::prelude::*;
-use recon_engine::recon::model::{BankRow, Input, Order, Output, SettlementLine, TxnType};
+use recon_engine::recon::model::{
+    BankRow, BatchMatchMethod, Input, Order, Output, SettlementLine, TxnType,
+};
 use recon_engine::recon::reconcile;
 use recon_engine::recon::rules::{Tolerances, fee_for, mdr_bps};
+use recon_engine::recon::subset::{SubsetSearch, find_unique_subset};
 
 const METHODS: [&str; 4] = ["upi", "card", "netbanking", "wallet"];
 
@@ -124,21 +130,29 @@ fn check_invariants(input: &Input, out: &Output) {
         .iter()
         .map(|m| m.settlement_id.as_str())
         .collect();
-    let rows: HashSet<i64> = out
-        .batch_matches
-        .iter()
-        .map(|m| m.bank_transaction_id)
-        .collect();
     assert_eq!(
         batches.len(),
         out.batch_matches.len(),
         "a batch matched twice"
     );
-    assert_eq!(
-        rows.len(),
-        out.batch_matches.len(),
-        "a bank row matched twice"
-    );
+    // Per bank row: (methods used, sum of batch nets, bank amount, number of batches).
+    let mut by_row: HashMap<i64, (HashSet<BatchMatchMethod>, i64, i64, usize)> = HashMap::new();
+    for m in &out.batch_matches {
+        let e = by_row.entry(m.bank_transaction_id).or_default();
+        e.0.insert(m.method);
+        e.1 += m.batch_net_paise;
+        e.2 = m.bank_amount_paise;
+        e.3 += 1;
+    }
+    for (row, (methods, net_sum, amount, n)) in by_row {
+        assert_eq!(methods.len(), 1, "row {row} matched by two passes");
+        let method = *methods.iter().next().unwrap();
+        if method.is_many_to_one() {
+            assert_eq!(net_sum, amount, "row {row}: many-to-one match is not exact");
+        } else {
+            assert_eq!(n, 1, "a bank row matched twice");
+        }
+    }
 
     assert_eq!(
         out.counts.orders_matched + out.counts.orders_unmatched,
@@ -192,5 +206,69 @@ proptest! {
         }
         let out = reconcile(&input, &Tolerances::default());
         check_invariants(&input, &out);
+    }
+
+    #[test]
+    fn a_sweep_is_found_when_nothing_else_explains_it(
+        specs in order_specs(),
+        pick in any::<prop::sample::Index>(),
+        size in 2usize..=3,
+    ) {
+        // Every other batch is paid with its UTR, so only the sweep is left for Stage 4.
+        let mut input = consistent(&specs, &HashSet::new());
+        let n_rows = input.bank_rows.len();
+        prop_assume!(n_rows >= size);
+        let first = pick.index(n_rows - size + 1);
+        let members: Vec<BankRow> = input.bank_rows.drain(first..first + size).collect();
+        let last_day = members[size - 1].value_date;
+        prop_assume!((last_day - members[0].value_date).num_days() <= 2);
+        let total: i64 = members.iter().map(|r| r.amount_paise).sum();
+        // Otherwise the tolerance pass (Stage 2) would rightly take the row for one batch.
+        let tol = Tolerances::default();
+        prop_assume!(members
+            .iter()
+            .all(|r| (total - r.amount_paise).abs() > tol.batch_tolerance(r.amount_paise)));
+        input.bank_rows.push(BankRow {
+            id: 9_999,
+            value_date: last_day,
+            narration: "NEFT CR-DEMOPG PAYMENTS PVT LTD".into(),
+            ref_no: None,
+            amount_paise: total,
+            fingerprint: [255; 32],
+        });
+
+        let out = reconcile(&input, &tol);
+        check_invariants(&input, &out);
+        prop_assert!(out.exceptions.is_empty(), "unexpected: {:?}", out.exceptions);
+        let mut swept: Vec<String> = out
+            .batch_matches
+            .iter()
+            .filter(|m| m.bank_transaction_id == 9_999)
+            .inspect(|m| assert_eq!(m.method, BatchMatchMethod::SubsetSum))
+            .map(|m| m.settlement_id.clone())
+            .collect();
+        swept.sort();
+        let expected: Vec<String> =
+            members.iter().map(|r| format!("setl_{}", r.value_date)).collect();
+        prop_assert_eq!(swept, expected);
+    }
+
+    #[test]
+    fn meet_in_the_middle_agrees_with_brute_force(
+        amounts in prop::collection::vec(-60i64..60, 0..=12),
+        target in -150i64..150,
+    ) {
+        let n = amounts.len();
+        let solutions: Vec<u32> = (1u32..(1 << n))
+            .filter(|&mask| {
+                (0..n).filter(|&i| mask & (1 << i) != 0).map(|i| amounts[i]).sum::<i64>() == target
+            })
+            .collect();
+        let expected = match solutions[..] {
+            [] => SubsetSearch::NoSolution,
+            [only] => SubsetSearch::Unique(only),
+            _ => SubsetSearch::Ambiguous,
+        };
+        prop_assert_eq!(find_unique_subset(&amounts, target), expected);
     }
 }

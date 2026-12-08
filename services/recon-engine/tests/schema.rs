@@ -165,6 +165,47 @@ async fn exception_delta_cannot_be_negative_and_keys_are_unique_per_run(pool: Pg
 }
 
 #[sqlx::test]
+async fn only_many_to_one_matches_may_share_a_bank_row(pool: PgPool) {
+    let run = new_run(&pool).await;
+    let bank_import = new_import(&pool, "bank", Some("ACC-1")).await;
+    let row: i64 = sqlx::query_scalar(
+        "INSERT INTO bank_transactions (account_ref, txn_date, value_date, narration, ref_no,
+             debit_paise, credit_paise, balance_paise, row_fingerprint, import_id)
+         VALUES ('ACC-1', current_date, current_date, 'NEFT CR-DEMOPG', NULL, 0, 3000, 3000,
+             sha256('row'::bytea), $1)
+         RETURNING id",
+    )
+    .bind(bank_import)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let insert = |settlement_id: &'static str, method: &'static str| {
+        sqlx::query(
+            "INSERT INTO batch_bank_matches (run_id, settlement_id, bank_transaction_id, method,
+                 batch_net_paise, bank_amount_paise)
+             VALUES ($1, $2, $3, $4, 1000, 3000)",
+        )
+        .bind(run)
+        .bind(settlement_id)
+        .bind(row)
+        .bind(method)
+    };
+    // A sweep: one row pays two batches.
+    insert("setl_a", "subset_sum").execute(&pool).await.unwrap();
+    insert("setl_b", "subset_sum").execute(&pool).await.unwrap();
+    // A one-to-one method may use the row once ...
+    insert("setl_c", "utr").execute(&pool).await.unwrap();
+    // ... but not twice.
+    let err = insert("setl_d", "amount_window")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(violated(err), "batch_bank_matches_run_bank_row_single_key");
+    let err = insert("setl_e", "greedy").execute(&pool).await.unwrap_err();
+    assert_eq!(violated(err), "batch_bank_matches_method_check");
+}
+
+#[sqlx::test]
 async fn a_run_is_finished_exactly_when_it_is_not_running(pool: PgPool) {
     let err = sqlx::query(
         "INSERT INTO recon_runs (as_of, status, finished_at) VALUES (current_date, 'running', now())",
