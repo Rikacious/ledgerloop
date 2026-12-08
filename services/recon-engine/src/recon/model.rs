@@ -226,15 +226,26 @@ pub struct Exception {
     pub bank_transaction_id: Option<i64>,
     pub bank_ref: Option<String>,
     pub bank_date: Option<NaiveDate>,
+    /// The IST day the problem belongs to, for daily reporting (DOCUMENTATION §7.5): the
+    /// order's business day for order-level kinds, the line's or batch's `settled_on` for
+    /// settlement-side kinds, the bank value date for orphan credits.
+    pub business_date: NaiveDate,
     pub detail: String,
 }
 
 impl Exception {
     /// An exception with no references yet; callers fill in the ones that apply.
-    pub(crate) fn new(kind: ExceptionKind, entity: &str, delta_paise: i64, detail: String) -> Self {
+    pub(crate) fn new(
+        kind: ExceptionKind,
+        entity: &str,
+        business_date: NaiveDate,
+        delta_paise: i64,
+        detail: String,
+    ) -> Self {
         debug_assert!(delta_paise >= 0, "{kind:?} {entity}: negative delta");
         Self {
             kind,
+            business_date,
             severity: Severity::for_exception(kind, delta_paise),
             delta_paise,
             key: format!("{}:{entity}", kind.as_str()),

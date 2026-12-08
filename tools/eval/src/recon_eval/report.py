@@ -1,5 +1,6 @@
 """Render a score report as a Markdown table (for the terminal and the CI job summary) or JSON."""
 
+from recon_eval.grouping import GroupingScore, Tally
 from recon_eval.score import Report, TypeScore
 
 
@@ -39,6 +40,42 @@ def to_markdown(report: Report) -> str:
         "n/a = undefined (nothing injected or raised), never shown as 100%.",
     ]
     return "\n".join(lines)
+
+
+def _tally_row(name: str, t: Tally) -> str:
+    cells = [name, t.total, t.exact, t.wrong, t.unmatched, _pct(t.accuracy)]
+    return "| " + " | ".join(str(c) for c in cells) + " |"
+
+
+def grouping_markdown(g: GroupingScore, auto_match: float | None) -> str:
+    lines = [
+        "| Batch -> bank grouping | Bank rows | Exact | Wrong | Unmatched | Accuracy |",
+        "|---|---:|---:|---:|---:|---:|",
+        _tally_row("all payouts", g.all_payouts),
+        _tally_row("sweeps (2-4 batches)", g.sweeps),
+        "",
+        f"Matched groups not in payouts.csv: {g.extra_groups}. "
+        f"Auto-match rate (GET /reports/daily, all days): {_pct(auto_match)}.",
+    ]
+    return "\n".join(lines)
+
+
+def grouping_dict(g: GroupingScore, auto_match: float | None) -> dict:
+    def tally(t: Tally) -> dict:
+        return {
+            "total": t.total,
+            "exact": t.exact,
+            "wrong": t.wrong,
+            "unmatched": t.unmatched,
+            "accuracy": t.accuracy,
+        }
+
+    return {
+        "all_payouts": tally(g.all_payouts),
+        "sweeps": tally(g.sweeps),
+        "extra_groups": g.extra_groups,
+        "auto_match_rate": auto_match,
+    }
 
 
 def _as_dict(s: TypeScore) -> dict:

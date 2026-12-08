@@ -1,18 +1,17 @@
 //! The job queue and worker against a real Postgres (`#[sqlx::test]`): concurrent claims,
 //! leases, retries with backoff, reaping, crash recovery, and the HTTP endpoints.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use http_body_util::BodyExt;
+use axum::http::StatusCode;
+use common::{get, post_json as post};
 use recon_engine::jobs::queue::{self, FailOutcome, KIND_RECONCILE};
 use recon_engine::jobs::worker::{self, WorkerConfig};
-use recon_engine::{AppState, app};
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::PgPool;
-use tower::ServiceExt;
 
 const LONG: Duration = Duration::from_secs(600);
 
@@ -28,31 +27,6 @@ async fn status_of(pool: &PgPool, id: i64) -> (String, i32, Option<String>) {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-async fn call(pool: &PgPool, request: Request<Body>) -> (StatusCode, Value) {
-    let response = app(AppState::new(pool.clone()))
-        .oneshot(request)
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-
-async fn post(pool: &PgPool, uri: &str, body: &'static str) -> (StatusCode, Value) {
-    let request = Request::post(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .unwrap();
-    call(pool, request).await
-}
-
-async fn get(pool: &PgPool, uri: &str) -> (StatusCode, Value) {
-    call(pool, Request::get(uri).body(Body::empty()).unwrap()).await
 }
 
 #[sqlx::test]

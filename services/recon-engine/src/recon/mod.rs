@@ -6,11 +6,15 @@
 //! - [`matcher`]: the algorithm, a pure function.
 //! - [`subset`]: exact subset-sum (meet-in-the-middle) for many-to-one matching.
 //! - [`store`]: runs in Postgres (load a snapshot, run the matcher, write the results).
+//! - [`workflow`]: exception status and history, per stable exception key.
+//! - [`reports`]: a run's matches and the daily report.
 
 pub mod matcher;
 pub mod model;
+pub mod reports;
 pub mod rules;
 pub mod store;
 pub mod subset;
+pub mod workflow;
 
 pub use matcher::reconcile;

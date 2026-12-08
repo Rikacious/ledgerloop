@@ -102,7 +102,34 @@ pub struct StoredException {
     pub bank_transaction_id: Option<i64>,
     pub bank_ref: Option<String>,
     pub bank_date: Option<NaiveDate>,
+    /// Null only for runs made before the column existed.
+    pub business_date: Option<NaiveDate>,
     pub detail: String,
+    /// Workflow status of this exception's key (`open` if never changed), §7.5.
+    pub status: String,
+    pub assignee: Option<String>,
+}
+
+/// Columns of [`StoredException`], joined with the key's current workflow state. Used by
+/// every query that returns exceptions, so they all agree on what "status" means.
+macro_rules! exception_select {
+    () => {
+        "SELECT e.id, e.kind, e.severity, e.delta_paise, e.exception_key, e.order_ref,
+                e.payment_id, e.txn_id, e.settlement_id, e.bank_transaction_id, e.bank_ref,
+                e.bank_date, e.business_date, e.detail,
+                coalesce(s.status, 'open') AS status, s.assignee
+         FROM exceptions e
+         LEFT JOIN exception_states s ON s.exception_key = e.exception_key "
+    };
+}
+pub(crate) use exception_select;
+
+/// Filters for [`list_exceptions`].
+#[derive(Debug, Default)]
+pub struct ExceptionFilter {
+    pub kind: Option<ExceptionKind>,
+    /// Workflow status (`open`, `in_review`, `resolved`, `ignored`).
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -472,11 +499,11 @@ async fn insert_exceptions(
         sqlx::query(
             "INSERT INTO exceptions (run_id, kind, severity, delta_paise, exception_key,
                  order_ref, payment_id, txn_id, settlement_id, bank_transaction_id, bank_ref,
-                 bank_date, detail)
+                 bank_date, detail, business_date)
              SELECT $1, u.*
              FROM UNNEST($2::text[], $3::text[], $4::int8[], $5::text[], $6::text[],
                          $7::text[], $8::text[], $9::text[], $10::int8[], $11::text[],
-                         $12::date[], $13::text[]) AS u",
+                         $12::date[], $13::text[], $14::date[]) AS u",
         )
         .bind(run_id)
         .bind(chunk.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>())
@@ -501,6 +528,7 @@ async fn insert_exceptions(
         .bind(text(|e| &e.bank_ref))
         .bind(chunk.iter().map(|e| e.bank_date).collect::<Vec<_>>())
         .bind(chunk.iter().map(|e| e.detail.as_str()).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|e| e.business_date).collect::<Vec<_>>())
         .execute(&mut **tx)
         .await?;
     }
@@ -526,6 +554,14 @@ pub async fn abandon_runs(pool: &PgPool, job_id: i64) -> Result<u64, sqlx::Error
 // ---------------------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------------------
+
+/// The newest succeeded run: what the workflow and report endpoints use when no `run_id`
+/// is given.
+pub async fn latest_succeeded_run(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT max(id) FROM recon_runs WHERE status = 'succeeded'")
+        .fetch_one(pool)
+        .await
+}
 
 pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx::Error> {
     let record: Option<RunRecord> = sqlx::query_as(
@@ -578,7 +614,7 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
 pub async fn list_exceptions(
     pool: &PgPool,
     run_id: i64,
-    kind: Option<ExceptionKind>,
+    filter: &ExceptionFilter,
     after_id: i64,
     limit: i64,
 ) -> Result<Option<ExceptionPage>, sqlx::Error> {
@@ -591,17 +627,17 @@ pub async fn list_exceptions(
     }
 
     // One extra row tells us whether another page follows.
-    let mut exceptions: Vec<StoredException> = sqlx::query_as(
-        "SELECT id, kind, severity, delta_paise, exception_key, order_ref, payment_id, txn_id,
-                settlement_id, bank_transaction_id, bank_ref, bank_date, detail
-         FROM exceptions
-         WHERE run_id = $1 AND id > $2 AND ($3::text IS NULL OR kind = $3)
-         ORDER BY id
-         LIMIT $4",
-    )
+    let mut exceptions: Vec<StoredException> = sqlx::query_as(concat!(
+        exception_select!(),
+        "WHERE e.run_id = $1 AND e.id > $2 AND ($3::text IS NULL OR e.kind = $3)
+           AND ($4::text IS NULL OR coalesce(s.status, 'open') = $4)
+         ORDER BY e.id
+         LIMIT $5"
+    ))
     .bind(run_id)
     .bind(after_id)
-    .bind(kind.map(ExceptionKind::as_str))
+    .bind(filter.kind.map(ExceptionKind::as_str))
+    .bind(filter.status.as_deref())
     .bind(limit + 1)
     .fetch_all(pool)
     .await?;

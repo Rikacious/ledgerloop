@@ -11,13 +11,10 @@ use axum::http::StatusCode;
 use chrono::NaiveDate;
 use serde::Deserialize;
 
+use super::exceptions::{ListParams, list_page};
 use crate::AppState;
 use crate::error::ApiError;
-use crate::recon::model::ExceptionKind;
 use crate::recon::store::{self, ExceptionPage, RunSummary};
-
-const DEFAULT_PAGE: i64 = 1_000;
-const MAX_PAGE: i64 = 10_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,29 +50,12 @@ pub async fn get(
         .ok_or_else(|| ApiError::NotFound(format!("run {id} not found")))
 }
 
-#[derive(Deserialize)]
-pub struct ExceptionParams {
-    kind: Option<String>,
-    /// Page size (default 1,000, max 10,000).
-    limit: Option<i64>,
-    /// Return exceptions with an id greater than this (the previous page's `next_after_id`).
-    after_id: Option<i64>,
-}
-
+/// Same filters and paging as `GET /exceptions` (`run_id` is ignored here: it's in the
+/// path).
 pub async fn exceptions(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Query(params): Query<ExceptionParams>,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<ExceptionPage>, ApiError> {
-    let kind = params
-        .kind
-        .as_deref()
-        .map(str::parse::<ExceptionKind>)
-        .transpose()
-        .map_err(ApiError::Unprocessable)?;
-    let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    store::list_exceptions(&state.pool, id, kind, params.after_id.unwrap_or(0), limit)
-        .await?
-        .map(Json)
-        .ok_or_else(|| ApiError::NotFound(format!("run {id} not found")))
+    list_page(&state, id, &params).await
 }

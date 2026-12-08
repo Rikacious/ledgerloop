@@ -14,7 +14,7 @@ mod routes;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use sqlx::PgPool;
 
 /// Shared state handed to every request handler. `PgPool` is an `Arc` inside,
@@ -59,5 +59,10 @@ pub fn app(state: AppState) -> Router {
             post(routes::jobs::create_reconciliation),
         )
         .route("/jobs/{id}", get(routes::jobs::get))
+        .route("/exceptions", get(routes::exceptions::list))
+        .route("/exceptions/{id}", patch(routes::exceptions::update))
+        .route("/exceptions/{id}/events", get(routes::exceptions::events))
+        .route("/matches", get(routes::reports::matches))
+        .route("/reports/daily", get(routes::reports::daily))
         .with_state(state)
 }

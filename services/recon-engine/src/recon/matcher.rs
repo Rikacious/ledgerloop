@@ -108,6 +108,7 @@ fn match_orders(input: &Input, out: &mut Output, exceptions: &mut Vec<Exception>
                 let mut e = Exception::new(
                     ExceptionKind::MissingSettlement,
                     &order.payment_id,
+                    order.business_date,
                     order.amount_paise,
                     format!(
                         "order of {} on {} not settled by {} (T+{MAX_SETTLEMENT_LAG_DAYS} limit {due})",
@@ -136,6 +137,7 @@ fn match_orders(input: &Input, out: &mut Output, exceptions: &mut Vec<Exception>
             let mut e = Exception::new(
                 ExceptionKind::PartialPayment,
                 &order.payment_id,
+                order.business_date,
                 shortfall,
                 format!(
                     "settled {} of order {}",
@@ -152,6 +154,7 @@ fn match_orders(input: &Input, out: &mut Output, exceptions: &mut Vec<Exception>
             let mut e = Exception::new(
                 ExceptionKind::DelayedSettlement,
                 &order.payment_id,
+                order.business_date,
                 0,
                 format!("settled T+{lag}, limit T+{MAX_SETTLEMENT_LAG_DAYS}"),
             );
@@ -178,6 +181,7 @@ fn unknown_line(line: &SettlementLine) -> Exception {
     let mut e = Exception::new(
         ExceptionKind::UnknownSettlementLine,
         &line.txn_id,
+        line.settled_on,
         line.gross_paise.abs(),
         format!(
             "{} of {} for order {:?} matches no imported order",
@@ -228,6 +232,7 @@ fn check_refunds(input: &Input, exceptions: &mut Vec<Exception>) {
                 let mut e = Exception::new(
                     ExceptionKind::DuplicateRefund,
                     &line.txn_id,
+                    line.settled_on,
                     excess,
                     format!(
                         "refunds total {} but the order shows {} refunded",
@@ -262,6 +267,7 @@ fn check_fees(input: &Input, tol: &Tolerances, exceptions: &mut Vec<Exception>) 
             let mut e = Exception::new(
                 ExceptionKind::ExcessFee,
                 &line.txn_id,
+                line.settled_on,
                 excess,
                 format!(
                     "charged fee {} + GST {}, contract {bps} bps gives {} + {}",
@@ -415,6 +421,7 @@ fn match_batches(
             let mut e = Exception::new(
                 ExceptionKind::MissingPayout,
                 batch.settlement_id,
+                batch.settled_on,
                 batch.net_paise.abs(),
                 format!(
                     "batch net {} settled on {} has no bank movement",
@@ -445,6 +452,7 @@ fn match_batches(
             let mut e = Exception::new(
                 ExceptionKind::BatchMismatch,
                 batch.settlement_id,
+                batch.settled_on,
                 diff.abs(),
                 format!(
                     "bank {}: {} for batch net {}",
@@ -480,6 +488,7 @@ fn match_batches(
         let mut e = Exception::new(
             ExceptionKind::OrphanBankCredit,
             &hex(&row.fingerprint),
+            row.value_date,
             row.amount_paise.abs(),
             detail,
         );

@@ -1,4 +1,4 @@
-"""Where exceptions come from: the recon-engine API (decision 15) or a saved JSON file."""
+"""Where results come from: the recon-engine API (decision 15) or a saved JSON file."""
 
 import json
 import urllib.parse
@@ -26,6 +26,28 @@ def fetch_exceptions(api: str, run_id: int) -> list[dict]:
         if page.get("next_after_id") is None:
             return exceptions
         after = page["next_after_id"]
+
+
+def fetch_batch_matches(api: str, run_id: int) -> list[dict]:
+    """Every batch -> bank match of a run (GET /matches?type=batch), following `next_after`."""
+    base = f"{api.rstrip('/')}/matches"
+    matches: list[dict] = []
+    after = ""
+    while True:
+        params = {"run_id": run_id, "type": "batch", "limit": PAGE_SIZE}
+        if after:
+            params["after"] = after
+        page = _get_json(f"{base}?{urllib.parse.urlencode(params)}")
+        matches.extend(page["matches"])
+        if page.get("next_after") is None:
+            return matches
+        after = page["next_after"]
+
+
+def fetch_daily(api: str, run_id: int) -> dict:
+    """GET /reports/daily for a run: per-day matched and eligible counts, ₹ at risk."""
+    query = urllib.parse.urlencode({"run_id": run_id})
+    return _get_json(f"{api.rstrip('/')}/reports/daily?{query}")
 
 
 def load_exceptions(path: Path) -> list[dict]:

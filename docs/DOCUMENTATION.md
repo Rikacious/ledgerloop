@@ -73,6 +73,8 @@ Week 3:
 - Generator: several payout cycles per day (`--cycles-per-day`) and multi-batch "sweep" credits without a UTR (`--sweep-rate`), with `payouts.csv` as the answer key for which batches each bank row pays ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
 - Many-to-one matching (Stage 4): a bank credit without a UTR that pays several settlement batches is matched by day totals, then by an exact subset-sum that must have exactly one solution ([§7.3](#73-many-to-one-settlement-matching)).
 - Background jobs: `POST /reconciliations` queues a reconciliation that a worker process runs; `GET /jobs/{id}` reports its status and result. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold leases renewed by heartbeats, retry with exponential backoff, and recover runs left behind by a crashed worker ([§7.6](#76-background-jobs)).
+- Exception workflow: `GET /exceptions` (filter by run, kind and status), `PATCH /exceptions/{id}` (status, assignee, note) with an event history. A status belongs to the stable `exception_key`, so "resolved" carries over to later runs ([§7.5](#75-exceptions-workflow)).
+- `GET /matches` (order and batch matches of a run) and `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) ([§8](#8-api-reference)).
 
 ## 4. Architecture
 
@@ -248,6 +250,8 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 | `recon_runs_finished_when_done`, `recon_runs_error_only_when_failed` | `finished_at` is set exactly when the run is no longer running; only failed runs carry an error |
 | `jobs_lease_only_when_running` | a job has a lease exactly while it is `running` |
 | `jobs_result_only_when_succeeded`, `jobs_attempts_within_max` | only a succeeded job has a result; `attempts ≤ max_attempts` |
+
+**Exception workflow** (migration `20261208140000_exception_workflow.sql`, §7.5): `exception_states (exception_key PK, status open|in_review|resolved|ignored, assignee, updated_at)`. No row means `open`. `exception_events (id, exception_key FK, from_status, to_status, assignee, note, created_at)` is append-only, indexed on `(exception_key, id)`. `exceptions.business_date` is the IST day an exception belongs to; it is null for runs made before the column existed.
 
 **Jobs** (migration `20261208120000_jobs.sql`, §7.6): `jobs (id, kind, payload jsonb, status queued|running|succeeded|failed, attempts, max_attempts, run_after, lease_expires_at, locked_by, last_error, result jsonb, created_at, updated_at)`, indexed on `(status, run_after)` for the claim query. `recon_runs.job_id` (nullable FK) links a run to the job that produced it; it is null for `POST /recon-runs`.
 
@@ -445,7 +449,24 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 
 ### 7.5 Exceptions workflow
 
-<!-- TODO (week 3): statuses (open / in review / resolved / ignored), how a user resolves one, carrying status forward between runs by exception_key. -->
+Code: `recon/workflow.rs`, `routes/exceptions.rs`. Decision 20.
+
+**Statuses:** `open` (the default; no state row), `in_review`, `resolved` and `ignored`. Any status may follow any other. Reopening a resolved exception is legitimate (the fix didn't hold), and the history shows it.
+
+**Status belongs to the key, not to the row.** Every run is a fresh snapshot and writes new exception rows, but the same problem gets the same `exception_key` in every run. The status is therefore stored once per key in `exception_states`, and every query that returns exceptions joins it (`coalesce(status, 'open')`). Resolving `excess_fee:pay_…` in run 7 means it shows as `resolved` in run 8, 9, … without anything being copied forward. An exception that disappears (it was fixed at the source) simply stops appearing, and its state row stays, harmlessly.
+
+**Changing it:** `PATCH /exceptions/{id}` with any of `status`, `assignee` (an empty string clears it) and `note`, by the id of the exception in any run. In one transaction it:
+1. creates the key's state row if it has none (`INSERT … ON CONFLICT DO NOTHING`);
+2. locks the state row (`SELECT … FOR UPDATE`), so two concurrent changes are serialised and each event's `from_status` is exact;
+3. updates the state;
+4. appends an event `(from_status, to_status, assignee, note)`.
+
+An unknown status, an empty body or an unknown field is `422`, and nothing is written. `GET /exceptions/{id}/events` returns the key's history, oldest first.
+
+**Business date.** The matcher stamps every exception with the IST day it belongs to, for the daily report:
+- the order's business day for `missing_settlement`, `partial_payment` and `delayed_settlement`;
+- the line's or batch's `settled_on` for `excess_fee`, `duplicate_refund`, `unknown_settlement_line`, `batch_mismatch` and `missing_payout`;
+- the bank value date for `orphan_bank_credit`.
 
 **Kinds** (each injected anomaly type has its own kind; two more exist for real-world cases the generator never creates):
 
@@ -461,7 +482,7 @@ Refunds carry no fee and no GST (the gateway keeps the fee on the original payme
 | `unknown_settlement_line` | (not injected) | \|line gross\| | `unknown_settlement_line:<txn_id>` |
 | `missing_payout` | (not injected) | \|batch net\| | `missing_payout:<settlement_id>` |
 
-Δ is never negative; the direction (over- or under-paid) is in `detail`. `exception_key` is stable across runs (bank rows use their import fingerprint, which doesn't change), so week 3 can carry a status from one run to the next.
+Δ is never negative; the direction (over- or under-paid) is in `detail`. `exception_key` is stable across runs (bank rows use their import fingerprint, which doesn't change), which is what lets a status carry over from one run to the next.
 
 **Severity:**
 - `high`: Δ ≥ ₹10,000;
@@ -659,6 +680,27 @@ Real response, from compose with two workers on the 100k dataset (2026-12-08):
 }
 ```
 
+**`GET /exceptions`** lists a run's exceptions with their workflow status: `run_id` (default: the latest succeeded run; `404` if there is none), `kind`, `status`, `limit` (default 1,000, max 10,000), and the keyset cursor `after_id` / `next_after_id`. Each exception has the §7.5 fields plus `business_date`, `status` and `assignee`. `GET /recon-runs/{id}/exceptions` takes the same filters. **`PATCH /exceptions/{id}`** changes the status (§7.5) and returns the updated exception; **`GET /exceptions/{id}/events`** returns `{exception_key, events: [{id, from_status, to_status, assignee, note, created_at}]}`.
+
+```sh
+curl "http://localhost:8080/exceptions?status=open&kind=excess_fee"
+curl -X PATCH -H "Content-Type: application/json" \
+     -d '{"status":"resolved","assignee":"asha","note":"gateway refunded the fee"}' \
+     http://localhost:8080/exceptions/42
+```
+
+**`GET /matches?type=order|batch`** lists a run's matches (`run_id` defaults to the latest succeeded run; optional `date_from`, `date_to`; `limit`; cursor `after` / `next_after`).
+- `order` rows: `id` (the order's row id, also the cursor), `order_id`, `business_date`, `amount_paise`, `payment_id`, `method` (`payment_id` or `order_ref`), and the line's `txn_id`, `settlement_id`, `settled_on` and `gross_paise`. Dates filter on `business_date`.
+- `batch` rows: `settlement_id` (the cursor), `method` (`utr`, `amount_window`, `amount_tolerance`, `day_total`, `subset_sum`), `batch_net_paise`, `bank_transaction_id`, `value_date`, `bank_ref` and `bank_amount_paise`. A sweep appears once per batch it paid, with the same bank row. Dates filter on the bank `value_date`.
+
+**`GET /reports/daily`** (`run_id`, and `date` or `date_from` / `date_to`) returns `{run_id, as_of, days: [...]}`, one entry per IST day, oldest first:
+- `orders: {matched, eligible}` by business day. An order is eligible if it was matched, or if its T+3 grace period ended by the run's `as_of`; orders still inside it can't be judged yet;
+- `batches: {matched, eligible}` by settlement day (every batch with a non-zero net);
+- `auto_match_rate` = matched ÷ eligible over both (`null` if nothing is eligible). "Matched" means paired without a person; the pair may still carry an exception, such as a partial payment;
+- `at_risk_paise` and `at_risk_by_kind` (count and ₹ per kind): exceptions whose status is `open` or `in_review`, by their `business_date`.
+
+Orders and settlement lines are read from the current tables, so rows imported after the run count as unmatched until the next run.
+
 `status` is `queued` (waiting, possibly for a retry's backoff: see `run_after` and `last_error`), `running` (a worker holds a lease until `lease_expires_at`), `succeeded` or `failed`. `GET /recon-runs/{id}` shows the run's `job_id`.
 
 ## 9. Configuration
@@ -764,6 +806,13 @@ To keep a benchmark database intact, point a second API at its own database, e.g
   - byte-identical output for the same seed;
   - exact anomaly counts and a matching ground truth;
   - malformed lines that match `malformed.csv`.
+- **Workflow and reports (Rust, real Postgres):** `tests/workflow.rs`:
+  - a resolved status survives the next run;
+  - every change is in the history;
+  - invalid changes and filters are a 422 and write nothing;
+  - `/matches` pages through every match, with date filters;
+  - the daily report adds up to the run, and resolving an exception takes its ₹ out of that day's at-risk total.
+- **Shared test helpers:** `tests/common/mod.rs` (fixture files, multipart uploads, JSON requests).
 - **Jobs (Rust, real Postgres):** `tests/jobs.rs` covers concurrent claims, lease expiry and fencing, backoff and the last attempt, reaping, crash recovery of an abandoned run, and the endpoints (§7.6).
 - **Matcher (Rust, no database):** unit tests per exception kind and per matching pass, four proptests (`tests/matcher_props.rs`, including meet-in-the-middle vs brute force) and fixture tests reproducing `ground_truth.csv` exactly on two fixture sets, plus `payouts.csv` groupings on `sweeps` (`tests/matcher_fixtures.rs`). See §7.2 and §7.3.
 - **Runs API (Rust):** `tests/recon_runs.rs` imports the fixtures through the router, runs a reconciliation and checks the counts per kind, stable exception keys across runs, paging, `as_of` and the error statuses.
@@ -803,6 +852,13 @@ Per anomaly type:
 - An exception on the right entity with the wrong kind counts as an FP for the kind raised *and* an FN for the kind injected.
 
 Kinds the generator never injects (`missing_payout`, `unknown_settlement_line`) are listed separately as a count. On generated data, any such exception is a matcher mistake.
+
+**Batch → bank grouping (Stage 4).** With `--api`, `recon-eval` also reads the run's batch matches (`GET /matches?type=batch`) and compares them with the generator's `payouts.csv` (the one next to `--truth`, or `--payouts`). A bank row is identified by (value date, signed amount, reference). For every answer-key row that pays at least one batch:
+- **exact:** the run matched it to exactly the batches listed;
+- **wrong:** the run matched it to a different set;
+- **unmatched:** the run matched it to none.
+
+Accuracy = exact ÷ rows, reported for all payouts and for sweeps alone. Matched groups that appear nowhere in the answer key (for example an orphan credit matched to leftover batches) are counted separately. It also prints the **auto-match rate**, summed over every day of `GET /reports/daily`.
 
 ### 12.1 Synthetic data generator (`tools/datagen`)
 
@@ -938,6 +994,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. | 2026-12-07 |
 | 18 | Many-to-one (Stage 4): day totals first, then an exact meet-in-the-middle subset-sum over the leftover batches in the window, capped at 30 candidates, accepted only with exactly one solution | Day totals only; greedy accumulation by date; integer programming / a global assignment over all rows | Day totals catch the common case cheaply; the subset search catches sweeps that span days or skip a cycle. Requiring a unique exact solution keeps the "never guess" rule of decision 14. MITM makes 30 candidates cost 2 × 2^15 sums instead of 2^30. A global assignment is NP-hard and buys nothing measurable over a fixed processing order. The generator gained payout cycles and sweeps, with `payouts.csv` as the answer key, to test it. | 2026-12-08 |
 | 19 | Background jobs: one binary with a `ROLE` flag (`api`, `worker`, `all`); a Postgres `jobs` table claimed with `FOR UPDATE SKIP LOCKED`; 60 s leases with 20 s heartbeats; `attempts` as the fencing token; 3 attempts with 5 s × 2^n backoff (cap 5 min, ±20% jitter) | A separate worker binary; in-process background tasks in the API only; an external queue (Redis, RabbitMQ) | One image to build, test and deploy, scaled per role in compose. Postgres is already there and gives transactional enqueueing with no new infrastructure; SKIP LOCKED makes it a correct multi-consumer queue at this volume. Leases plus fencing survive worker crashes and stalls without a coordinator. | 2026-12-08 |
+| 20 | Exception status in an `exception_states` table keyed by the stable `exception_key`, plus an append-only `exception_events` history | A status column on `exceptions`, copied forward into each new run; a status column updated in place across runs | Runs stay immutable snapshots, and a status survives any number of runs with no copy step that could miss or duplicate. The key already identifies "the same problem" (week 2). One row per key keeps PATCH a single-row update under a row lock. | 2026-12-08 |
 
 ## 15. Security and privacy
 
@@ -957,6 +1014,8 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - **`duplicate_refund` trusts the orders export:** a genuine refund newer than the export looks like a duplicate.
 - **Stage 2 fallback is O(batches × bank rows)**; fine at a few batches per day, needs an interval index if that grows a lot.
 - **Stage 4 is exact and sequential:** a sweep that also has a mismatch is not found (it stays an orphan plus missing payouts); rows are processed in date order, so two sweeps competing for one batch would be settled by that order rather than globally; a row with more than 30 candidate batches is only tried against day totals.
+- **Workflow:** any status may follow any other (no state machine); there are no users or permissions yet, so `assignee` is free text. A key whose amount changes between runs (say, a larger shortfall) keeps its status: resolving it once hides a later, bigger version of the same problem.
+- **Daily report** reads orders and lines from the current tables rather than the run's snapshot, so imports after the run skew it until the next run.
 - **Jobs:** workers poll (1 s when idle) rather than using `LISTEN/NOTIFY`; each worker runs one job at a time; finished jobs are never deleted (no retention yet); `peak_rss_kb` is per process, not per job, and Linux-only. A worker that lost its lease still finishes its computation before its write is refused: wasted work, never wrong data.
 - **The database enforces "one row, one batch" only for the one-to-one methods** (partial unique index). That a row used by Stage 4 is not also used by a one-to-one method is guaranteed by the matcher, not by a constraint.
 

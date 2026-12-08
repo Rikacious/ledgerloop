@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::importer::ImportError;
 use crate::recon::store::RunError;
+use crate::recon::workflow::WorkflowError;
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -61,6 +62,16 @@ impl From<RunError> for ApiError {
         match e {
             RunError::Invalid(_) => Self::Unprocessable(e.to_string()),
             RunError::Db(_) | RunError::Task(_) => Self::Internal(e.to_string()),
+        }
+    }
+}
+
+impl From<WorkflowError> for ApiError {
+    fn from(e: WorkflowError) -> Self {
+        match e {
+            WorkflowError::NotFound(m) => Self::NotFound(m),
+            WorkflowError::Invalid(m) => Self::Unprocessable(m),
+            WorkflowError::Db(e) => Self::Internal(e.to_string()),
         }
     }
 }
