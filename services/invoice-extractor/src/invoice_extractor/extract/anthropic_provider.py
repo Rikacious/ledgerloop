@@ -134,6 +134,8 @@ class AnthropicProvider:
             raise ProviderError("unavailable", f"HTTP {e.status_code}", self.model) from e
         except anthropic.APIConnectionError as e:
             raise ProviderError("unavailable", "could not reach the API", self.model) from e
+        except anthropic.AnthropicError as e:  # e.g. no credentials configured at all
+            raise ProviderError("config", f"{type(e).__name__}: {e}", self.model) from e
         latency_ms = round((time.perf_counter() - started) * 1000)
         hops = hops_of(message)
 

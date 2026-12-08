@@ -275,6 +275,21 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 
 **Indexes:** the unique keys above, plus `import_errors (import_id, line_no)` for listing errors and `exceptions (run_id, id)` for paging a run's exceptions. The week 3 migrations add `jobs (status, run_after)`, `recon_runs (job_id)`, `exception_events (exception_key, id)` and the partial unique index on `batch_bank_matches`. The matcher reads whole tables into memory (decision 12), so it needs no lookup indexes. The list endpoints were measured at 1M orders; no further index was added, because none helped (§13).
 
+**Invoice extractor: schema `extractor`** (decision 30; `services/invoice-extractor/migrations/0001_init.sql`). This is the same Postgres, a separate schema, owned by the Python service. recon-engine never reads it: approved invoices reach recon-engine only through the outbox and its API (§7.9).
+
+| Table | Holds | Keys and constraints |
+|---|---|---|
+| `extractions` | One row per LLM outcome: sha256, model, prompt version, served model, stop reason, `output` jsonb (null if refused), `hops` jsonb, tokens, `cost_micro_usd`, `latency_ms`, `cache_hit` | Committed **before** the invoice row, so a paid answer survives a later failure. Partial index `(sha256, model, prompt_version) WHERE output IS NOT NULL` serves the extraction cache. |
+| `invoices` | The file (`content` bytea, ≤ 10 MB, PDF/JPEG/PNG), status `needs_review / extracted / approved / rejected`, current `fields` jsonb (as extracted, then corrected), `corrected_fields`, `rule_results` jsonb, the parsed bill key (`supplier_gstin`, `financial_year`, `invoice_no_norm`), `invoice_date`, `grand_total_paise`, `duplicate_of` | `sha256` unique (the same file is one invoice). **`invoices_bill_key`**: a partial unique index on (supplier GSTIN, FY, normalised invoice number) `WHERE duplicate_of IS NULL AND status <> 'rejected'`, so one live invoice owns each bill. A later upload of the same bill is stored with `duplicate_of` set and goes to review; rejecting the owner releases the key. A CHECK rule: an approved invoice is not a duplicate and has a total. |
+| `review_reasons` | `(invoice_id, code, field, detail)` | Replaced on every re-validation |
+| `invoice_events` | Append-only history: `uploaded`, `corrected`, `approved`, `rejected`, `sent`, `send_failed`, with actor and detail | `(invoice_id, id)` index |
+| `outbox` | One row per approved invoice: `payload` jsonb, status `pending / sent / failed`, `attempts`, `next_attempt_at`, `last_error`, `response_status` | `invoice_id` unique; partial index `(next_attempt_at, id) WHERE status = 'pending'` for the claim |
+| `schema_migrations` | Applied file name and SHA-256 | A changed, already-applied file is an error |
+
+Migrations are plain SQL, applied at startup by `db/migrate.py`:
+- one transaction per file;
+- under a session-level `pg_advisory_lock`, so two replicas starting together apply each file once (tested by racing two runners on an empty database).
+
 ## 7. Components
 
 ### 7.1 Ingestion
@@ -740,7 +755,23 @@ The LLM only *reads* the invoice. Whether the invoice is a valid GST invoice is 
 
 ### 7.9 Payables integration
 
-<!-- TODO: How approved invoices become payables in the recon engine, and how payables are matched against bank debits. -->
+<!-- TODO (week 4 step 5 / week 5): recon-engine's POST /payables and payables table; matching payables against bank debits. -->
+
+**From approval to recon-engine: a transactional outbox** (decision 31, `services/invoice-extractor/src/invoice_extractor/outbox.py`).
+
+1. `POST /invoices/{id}/approve` sets `status = 'approved'` and inserts the `outbox` row with the payload, **in the same transaction**. An approved invoice is therefore always queued, and nothing is queued without an approval. There is no "approved, but the HTTP call failed" state to repair.
+2. The sender, an asyncio task in the app's lifespan, claims one due row:
+   - `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)`, the same pattern as recon-engine's jobs (§7.6);
+   - the claim pushes `next_attempt_at` forward by a lease (`OUTBOX_LEASE_SECS`) and counts the attempt, then commits.
+3. It POSTs the payload to `RECON_URL/payables` **outside** any transaction:
+   - `200` / `201`: the row is marked `sent`, and an event is recorded;
+   - `4xx`: the row is marked `failed`, for a person to look at. A `409` means recon-engine already holds this bill with different amounts;
+   - `5xx` or no answer: the row is retried after `min(cap, base × 2^(attempt−1))` with equal jitter (half fixed, half random).
+4. Each outcome is written only if `attempts` still equals the claimed value. A slow send whose lease ran out can't overwrite a newer claim's result.
+
+**Delivery guarantee:** at least once, plus an idempotent receiver. A crash after recon-engine accepted but before the row was marked `sent` means a re-send after the lease. recon-engine answers `200` for an identical payload on the same bill key, so the payable is recorded once (tested with a mock recon-engine).
+
+**Payload:** `supplier_gstin`, `supplier_name`, `invoice_no`, `invoice_date`, `financial_year`, `total_paise` (the grand total) and `source_invoice_id`. The invoice number is sent normalised (case and spaces removed), the same form the duplicate key uses.
 
 ## 8. API reference
 
@@ -749,6 +780,13 @@ The LLM only *reads* the invoice. Whether the invoice is a valid GST invoice is 
 | Service | Method | Path | Purpose | Request | Response |
 |---|---|---|---|---|---|
 | recon | GET | `/health` | Liveness plus database reachability | none | `200` or `503`, JSON (below) |
+| extractor | GET | `/health` | Database reachability | none | `200` `{"status":"ok","database":"ok"}` or `503` |
+| extractor | POST | `/invoices` | Upload an invoice; extracts it inline with the LLM, validates, decides review | multipart `file` (PDF/JPEG/PNG by content, ≤ `MAX_INVOICE_MB`) | `201` invoice; `200` same file again (no new call); `413`, `415`; `503` + `Retry-After` LLM unavailable; `502` LLM misconfigured |
+| extractor | GET | `/invoices/{id}` | One invoice: fields, reasons, rule results, bill key, LLM usage and cost | none | `200`, `404` |
+| extractor | GET | `/invoices` | List / review queue | `?status=`, `?after_id=`, `?limit=` (default 50, max 200) | `200` `{items, next_after_id}`, `422` bad status |
+| extractor | PATCH | `/invoices/{id}` | Reviewer corrects or confirms fields; re-validated | JSON `{reviewer, fields: {name: value}, lines?}` | `200` invoice; `409` approved/rejected; `422` unknown field |
+| extractor | POST | `/invoices/{id}/approve` | Approve; writes the outbox row in the same transaction | JSON `{reviewer}` | `200`; `409` with the open reasons if anything is in doubt |
+| extractor | POST | `/invoices/{id}/reject` | Reject; releases the bill key | JSON `{reviewer, reason}` | `200`; `409` if not open |
 | recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
 | recon | GET | `/imports/{id}` | Import counts and rejected rows | `?limit=N` row errors (default 100, max 10,000) | `200` import summary, `404` |
 | recon | POST | `/recon-runs` | Run a reconciliation over everything imported (synchronous in week 2) | optional JSON `{"as_of": "YYYY-MM-DD"}` | `201` run summary, `422` bad body |
@@ -899,7 +937,23 @@ Orders and settlement lines are read from the current tables, so rows imported a
 | `JOB_BACKOFF_BASE_SECS`, `JOB_BACKOFF_CAP_SECS` | recon-engine | `5`, `300` | Retry delay `base × 2^(attempt−1)`, capped; ±20% jitter. |
 | `JOB_POLL_MS` | recon-engine | `1000` | How long an idle worker sleeps before polling the queue again. |
 
-A `.env` file is loaded if present (via `dotenvy`); variables already set in the environment take priority.
+| `EXTRACTOR_DATABASE_URL` (else `DATABASE_URL`) | extractor | none (required) | Postgres for schema `extractor`. Tests use `TEST_DATABASE_URL` (else `DATABASE_URL`, else the compose default) and create a throwaway database per module. |
+| `ANTHROPIC_API_KEY` | extractor | none | Read by the Anthropic SDK itself, never by our code or logs. An `ant auth login` profile works instead. Without either, uploads fail with `502`. |
+| `LLM_MODEL` | extractor | `claude-opus-5-5` | Decision 28. |
+| `LLM_EFFORT` | extractor | `medium` | `low` … `max`; always sent explicitly. |
+| `LLM_MAX_TOKENS` | extractor | `16000` | Output cap; hitting it sends the invoice to review (`llm_truncated`). |
+| `LLM_FALLBACKS` | extractor | `default` | `default`: server-side refusal fallback; `off`. |
+| `LLM_MAX_RETRIES` | extractor | `2` | SDK retries for 429 / 5xx / connection errors. |
+| `LLM_MAX_CONCURRENCY`, `LLM_REQUESTS_PER_MIN` | extractor | `4`, `50` | In-process rate limit, per replica (§7.7). |
+| `USD_INR` | extractor | `88.00` | **An assumption**, not a live rate: converts the LLM cost to ₹. Update it when reporting. |
+| `MAX_INVOICE_MB` | extractor | `10` | Largest upload. |
+| `RECON_URL` | extractor | `http://localhost:8080` | Where the outbox sends `POST /payables`. |
+| `OUTBOX_POLL_MS`, `OUTBOX_LEASE_SECS` | extractor | `1000`, `30` | Idle poll interval; how long a claimed row is held. |
+| `OUTBOX_BACKOFF_BASE_SECS`, `OUTBOX_BACKOFF_CAP_SECS` | extractor | `2`, `300` | Retry delay `base × 2^(attempt−1)`, capped, equal jitter. |
+| `PORT`, `HOST`, `LOG_LEVEL` | extractor | `8090`, `0.0.0.0`, `INFO` | |
+| `MIGRATIONS_DIR` | extractor | the package's `migrations/` | Override for non-editable installs. |
+
+recon-engine loads a `.env` file if present (via `dotenvy`); variables already set in the environment take priority. The extractor doesn't load `.env` itself: compose passes the variables, or export them in the shell.
 
 ## 10. Setup and running
 
@@ -1323,6 +1377,8 @@ Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed 
 | 27 | The invoice test set is synthetic only for week 4: 50 generated invoices in 5 layouts, 20% of single-page ones degraded to JPEG scans, with 6 GST rule violations injected at exact counts (§12.2) | Add ~10 real invoices with personal data masked; synthetic PDFs only, no scans | Synthetic data gives an exact answer key for every field and every flag, and needs no masking. The scans stand in for some real-world mess (resolution, skew, noise). Known gap: real invoices vary in ways a generator doesn't (handwriting, stamps, odd templates), so accuracy on them is unmeasured (§16) | 2026-12-08 |
 | 28 | Claude Opus 5.5 (`claude-opus-5-5`) extracts by default, behind a `Provider` interface; the eval runs Sonnet 5.5 and Haiku 5.5 on the same invoices, and the default is revisited with measured accuracy, cost and latency (§13) | Haiku 5.5 by default (cheapest: $0.10 / $0.50 per MTok, 40× cheaper than Opus); Sonnet 5.5 as the middle ground; OCR + regex with no LLM | A misread GSTIN or amount costs more than the call does, so start from the most capable model and let measured numbers justify stepping down. OCR + regex breaks on every new layout. The interface keeps the choice a config value (`LLM_MODEL`) | 2026-12-08 |
 | 29 | Per-field confidence rated by the model (high / medium / low) plus the printed evidence text; anything not `high`, or with evidence missing from the PDF's text layer, goes to review. The eval measures calibration (accuracy per confidence level) | Token log-probabilities (not exposed for Claude); always review everything; a second model as checker (twice the cost) | Self-rated confidence is cheap but can be miscalibrated, so two checks don't trust it: the evidence check verifies values against the PDF text where there is one, and the eval measures whether `high` really is more accurate. Hand-written GST rules catch arithmetic errors regardless | 2026-12-08 |
+| 30 | The extractor stores its data in its own schema `extractor` of the same Postgres 16, with plain-SQL migrations applied at startup by a ~60-line runner on psycopg 3 (advisory lock, one transaction per file, checksums). No ORM | A separate database (or Postgres instance) per service; SQLAlchemy + Alembic; SQLite | One Postgres to run and back up, while the schema boundary keeps ownership clear (recon-engine never reads it). Hand-written SQL keeps the partial unique index, `FOR UPDATE SKIP LOCKED` and jsonb visible and explainable; the runner is small enough to read in an interview. Cost: no autogenerated migrations, and a shared server means a noisy neighbour can affect both services | 2026-12-08 |
+| 31 | Approved invoices reach recon-engine through a transactional outbox: approval and outbox row in one transaction; an async sender claims rows with `FOR UPDATE SKIP LOCKED`, POSTs, retries 5xx with jittered backoff; recon-engine's `POST /payables` is idempotent on (supplier GSTIN, FY, invoice number) | Call recon-engine synchronously inside approve; recon-engine reads the `extractor` schema directly; a message broker | A synchronous call either blocks approval when recon-engine is down or loses the payable if it fails after commit. Reading another service's tables couples their schemas. A broker is one more system to run for a few messages a day. The outbox gives at-least-once delivery with no new infrastructure, and the idempotent receiver turns it into exactly one payable (tested) | 2026-12-08 |
 
 ## 15. Security and privacy
 
@@ -1332,6 +1388,14 @@ Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed 
 - **`Config` doesn't implement `Debug`**, so `DATABASE_URL` (which contains the password) can't end up in logs through `{:?}`.
 - **The API container runs as a non-root user** (uid 10001) on a slim runtime image containing only the binary and CA certificates.
 - **CI** runs with a read-only `GITHUB_TOKEN` (`permissions: contents: read`).
+- **LLM key:**
+  - `ANTHROPIC_API_KEY` is read only by the Anthropic SDK, never by our code, so it can't appear in our objects, logs or error messages;
+  - tests and CI use `FakeProvider` and need no key.
+- **What the extractor logs per call:** first 12 hex characters of the file hash, model, cache hit, token counts, cost, latency. Never the file, never the extracted fields.
+- **What it stores:**
+  - the invoice file itself (`extractor.invoices.content`, up to 10 MB), so a reviewer can see it and corrections can be re-checked against its text layer;
+  - the model's raw output. Invoices carry business identifiers (GSTINs, addresses) and are kept in the database only;
+  - all test invoices are synthetic (decision 27).
 
 ## 16. Limitations and future work
 

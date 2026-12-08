@@ -59,6 +59,45 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+@dataclass
+class Assessment:
+    invoice: GstInvoice | None
+    rule_results: list[RuleResult]
+    reasons: list[Reason]
+    text_layer: bool
+
+
+def assess(
+    x: InvoiceExtraction,
+    data: bytes,
+    media_type: str,
+    corrected: frozenset[str] = frozenset(),
+) -> Assessment:
+    """Everything after the model call: parse, GST rules, confidence, evidence. Also run
+    when a reviewer corrects fields, with `corrected` naming the fields they changed."""
+    reasons: list[Reason] = []
+    invoice = None
+    rule_results: list[RuleResult] = []
+    try:
+        invoice = to_gst_invoice(x)
+    except Unreadable as e:
+        reasons += [Reason("unreadable_value", f, why) for f, why in e.problems]
+    if invoice is not None:
+        rule_results = validate(invoice)
+        reasons += rule_reasons(rule_results)
+    reasons += confidence_reasons(x)
+    text_layer = False
+    if media_type == "application/pdf":
+        text = pdf_text(data)
+        text_layer = text is not None
+        if text is not None:
+            reasons += [
+                Reason("evidence_not_found", f, why)
+                for f, why in evidence_misses(x, text, corrected)
+            ]
+    return Assessment(invoice, rule_results, reasons, text_layer)
+
+
 class Extractor:
     def __init__(
         self,
@@ -116,30 +155,11 @@ class Extractor:
             cache_hit=cache_hit,
             cost_micro_usd=cost,
         )
-        outcome.reasons = self.review(outcome, data, media_type)
-        outcome.status = status_for(outcome.reasons)
+        a = assess(result.extraction, data, media_type)
+        outcome.invoice, outcome.rule_results = a.invoice, a.rule_results
+        outcome.reasons, outcome.text_layer = a.reasons, a.text_layer
+        outcome.status = status_for(a.reasons)
         return outcome
-
-    def review(self, outcome: Outcome, data: bytes, media_type: str) -> list[Reason]:
-        x = outcome.extraction
-        assert x is not None
-        reasons: list[Reason] = []
-        try:
-            outcome.invoice = to_gst_invoice(x)
-        except Unreadable as e:
-            reasons += [Reason("unreadable_value", f, why) for f, why in e.problems]
-        if outcome.invoice is not None:
-            outcome.rule_results = validate(outcome.invoice)
-            reasons += rule_reasons(outcome.rule_results)
-        reasons += confidence_reasons(x)
-        if media_type == "application/pdf":
-            text = pdf_text(data)
-            outcome.text_layer = text is not None
-            if text is not None:
-                reasons += [
-                    Reason("evidence_not_found", f, why) for f, why in evidence_misses(x, text)
-                ]
-        return reasons
 
     def _log(self, digest, model, hops, latency_ms, cost, cache_hit) -> None:
         tokens_in = sum(h.input_tokens + h.cache_read_tokens + h.cache_write_tokens for h in hops)

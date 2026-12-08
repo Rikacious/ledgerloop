@@ -5,9 +5,18 @@ description = "Reads GST purchase invoices with an LLM, validates them against G
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=2.18.0",
+    "fastapi>=0.165.2",
+    "httpx>=0.29.0",
+    "psycopg-pool>=3.3.3",
+    "psycopg[binary]>=3.3.9",
     "pydantic>=2.14.4",
     "pypdf>=7.3.0",
+    "python-multipart>=0.0.34",
+    "uvicorn[standard]>=0.56.0",
 ]
+
+[project.scripts]
+invoice-extractor = "invoice_extractor.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

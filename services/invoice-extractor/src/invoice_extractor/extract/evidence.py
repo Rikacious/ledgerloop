@@ -35,13 +35,16 @@ def pdf_text(data: bytes) -> str | None:
     return text if text.strip() else None
 
 
-def evidence_misses(extraction: InvoiceExtraction, text: str) -> list[tuple[str, str]]:
-    """(field, why) for each key field whose evidence doesn't hold up against the text."""
+def evidence_misses(
+    extraction: InvoiceExtraction, text: str, skip: frozenset[str] = frozenset()
+) -> list[tuple[str, str]]:
+    """(field, why) for each key field whose evidence doesn't hold up against the text.
+    `skip`: fields a reviewer has corrected or confirmed; the reviewer is their evidence."""
     page = squash(text)
     misses = []
     for name in KEY_FIELDS:
         read = getattr(extraction, name)
-        if read.value is None:
+        if read.value is None or name in skip:
             continue
         if not read.evidence or not squash(read.evidence):
             misses.append((name, "no evidence given"))

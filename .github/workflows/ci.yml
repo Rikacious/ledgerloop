@@ -110,6 +110,23 @@ jobs:
   python:
     name: Python (ruff + pytest)
     runs-on: ubuntu-latest
+    services:
+      # invoice-extractor's service tests create a throwaway database per module here.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ledgerloop
+          POSTGRES_PASSWORD: ledgerloop
+          POSTGRES_DB: ledgerloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ledgerloop -d ledgerloop"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgresql://ledgerloop:ledgerloop@localhost:5432/ledgerloop
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7

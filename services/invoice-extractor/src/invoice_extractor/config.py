@@ -1,0 +1,70 @@
+"""Settings from environment variables (DOCUMENTATION §9). The API key is never read here:
+the Anthropic client reads ANTHROPIC_API_KEY itself, so the key never sits in our objects
+or logs."""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from invoice_extractor.db.migrate import MIGRATIONS_DIR
+from invoice_extractor.extract.cost import parse_usd_inr
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    value = default if raw in (None, "") else int(raw)
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str
+    llm_model: str = "claude-opus-5-5"
+    llm_effort: str = "medium"
+    llm_max_tokens: int = 16_000
+    llm_fallbacks: bool = True
+    llm_max_retries: int = 2
+    llm_max_concurrency: int = 4
+    llm_requests_per_min: int = 50
+    paise_per_usd: int = 8_800  # USD_INR=88.00, an assumption (§9)
+    max_invoice_bytes: int = 10 * 1024 * 1024
+    recon_url: str = "http://localhost:8080"
+    outbox_poll_ms: int = 1_000
+    outbox_lease_secs: int = 30
+    outbox_backoff_base_secs: int = 2
+    outbox_backoff_cap_secs: int = 300
+    migrations_dir: Path = MIGRATIONS_DIR
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        url = os.environ.get("EXTRACTOR_DATABASE_URL") or os.environ.get("DATABASE_URL")
+        if not url:
+            raise ValueError("set EXTRACTOR_DATABASE_URL or DATABASE_URL")
+        effort = os.environ.get("LLM_EFFORT", "medium")
+        if effort not in EFFORTS:
+            raise ValueError(f"LLM_EFFORT must be one of {EFFORTS}, got {effort!r}")
+        fallbacks = os.environ.get("LLM_FALLBACKS", "default")
+        if fallbacks not in ("default", "off"):
+            raise ValueError(f"LLM_FALLBACKS must be 'default' or 'off', got {fallbacks!r}")
+        return cls(
+            database_url=url,
+            llm_model=os.environ.get("LLM_MODEL", "claude-opus-5-5"),
+            llm_effort=effort,
+            llm_max_tokens=_int("LLM_MAX_TOKENS", 16_000),
+            llm_fallbacks=fallbacks == "default",
+            llm_max_retries=_int("LLM_MAX_RETRIES", 2, minimum=0),
+            llm_max_concurrency=_int("LLM_MAX_CONCURRENCY", 4),
+            llm_requests_per_min=_int("LLM_REQUESTS_PER_MIN", 50),
+            paise_per_usd=parse_usd_inr(os.environ.get("USD_INR", "88.00")),
+            max_invoice_bytes=_int("MAX_INVOICE_MB", 10) * 1024 * 1024,
+            recon_url=os.environ.get("RECON_URL", "http://localhost:8080").rstrip("/"),
+            outbox_poll_ms=_int("OUTBOX_POLL_MS", 1_000),
+            outbox_lease_secs=_int("OUTBOX_LEASE_SECS", 30),
+            outbox_backoff_base_secs=_int("OUTBOX_BACKOFF_BASE_SECS", 2),
+            outbox_backoff_cap_secs=_int("OUTBOX_BACKOFF_CAP_SECS", 300),
+            migrations_dir=Path(os.environ.get("MIGRATIONS_DIR", MIGRATIONS_DIR)),
+        )
