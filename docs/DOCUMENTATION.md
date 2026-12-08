@@ -80,6 +80,17 @@ Week 3:
   - a full reconciliation takes 11.9 s (median of 3), with ~980 MB peak memory;
   - accuracy is 17,109 / 17,109 ([§7.1](#71-ingestion), decisions 23–26).
 
+Week 4 (in progress):
+
+- Invoice generator (`datagen-invoices`): synthetic GST purchase invoices in 5 layouts, some delivered as degraded JPEG scans, with 6 GST rule violations at exact counts and an answer key with every printed value ([§12.2](#122-synthetic-gst-invoice-generator-datagen-invoices)).
+- GST rules, hand-written and property-tested: GSTIN check character, state codes, CGST+SGST vs IGST, lines vs totals, tax vs rate, grand total and round off, invoice-number format ([§7.8](#78-gst-validation-rules)).
+- Invoice extractor service (`services/invoice-extractor`, FastAPI):
+  - upload a PDF or photo; Claude reads it into a schema-checked JSON;
+  - rules, an evidence check against the PDF text and per-field confidence decide whether a person reviews it;
+  - a review queue with corrections;
+  - approval writes a transactional outbox to recon-engine;
+  - LLM cost and latency are logged per call ([§7.7](#77-invoice-extractor), [§7.9](#79-payables-integration)).
+
 ## 4. Architecture
 
 <!-- TODO (as components are built):
@@ -99,7 +110,13 @@ flowchart LR
     API -.->|startup: sqlx::migrate!| DB
     E["tools/eval<br/>(recon-eval)"] -->|"GET /jobs/{id}, GET /recon-runs/{id}/exceptions"| API
     G -.->|ground_truth.csv| E
+    U[Reviewer / client] -->|"HTTP :8090 POST /invoices,<br/>PATCH, approve"| X["invoice-extractor<br/>(Python, FastAPI)"]
+    X -->|"PDF / image → structured JSON"| L["Claude API<br/>(claude-opus-5-5)"]
+    X -->|"schema extractor:<br/>invoices, extractions, outbox"| DB
+    X -->|"outbox sender: POST /payables<br/>(week 4 step 5)"| API
 ```
+
+- **invoice-extractor** (Python, added in week 4): upload → LLM extraction (cached by file hash) → GST rules + evidence + confidence → `extracted` or `needs_review` → approve → outbox → recon-engine (§7.7–§7.9).
 
 - **recon-engine** (Rust) has two flows.
   - **Import** (§7.1) parses and validates the three file types, and stores them idempotently.
@@ -1054,9 +1071,16 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Eval (Python):** `tools/eval/tests` checks the scoring rules (TP/FP/FN, wrong kind, duplicate exceptions, n/a cases).
 - **End-to-end accuracy in CI:** the `eval` job builds the API, runs `scripts/eval_smoke.sh` against a fresh Postgres and puts the precision/recall table in the job summary. It fails on errors, not on scores (no threshold yet).
 - **Counts (2026-12-07):** 61 Rust tests, 60 Python tests.
+- **Invoice extractor (Python):** `services/invoice-extractor/tests`:
+  - money parser with the Rust parser's cases;
+  - GST rules: worked examples; hypothesis — valid invoices pass, each single mutation fails exactly its rule; the generator's answer key;
+  - extraction pipeline with `FakeProvider` and a stub SDK client (§7.7);
+  - the service against a real Postgres: a throwaway database per module, migrations from the app's startup, a mock recon-engine (`httpx.MockTransport`), covering upload idempotency, review, corrections, approval + outbox, duplicate bills, outbox retry and redelivery, refusals, outages, paging, racing migration runners. Skipped locally without Postgres; fails in CI.
+  - No test calls the real API.
+- **Counts (2026-12-08):** 96 Rust tests, 268 Python tests.
 - **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), two jobs:
   - *rust:* Postgres 16 service container; `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
-  - *python:* `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
+  - *python:* Postgres 16 service container (for the extractor's service tests); `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
 
 ## 12. Evaluation methodology
 

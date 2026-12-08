@@ -30,6 +30,8 @@
 | [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass) | 2026-12-08 | 3 | matcher | Sweep-heavy eval: 2 of 18 batch mismatches reported as missing payout + orphan; a sweep member made pass C ambiguous | resolved | > 1 h |
 | [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost) | 2026-12-08 | 3 | ingestion | `COLLATE "C"` gave no end-to-end gain; `ON CONFLICT`'s per-row speculative insertion and the FK triggers were the cost | resolved (decision 25) | > 1 h |
 | [J-012](#j-012-a-dropped-foreign-key-also-dropped-the-cascade-the-bench-reset-relied-on) | 2026-12-08 | 3 | matcher | After dropping the FKs, the benchmark's `TRUNCATE … CASCADE` left old match rows; the next run 1 hit a duplicate key | resolved | > 1 h |
+| [J-013](#j-013-the-invoice-generators-answer-key-had-invoices-with-two-problems) | 2026-12-08 | 4 | datagen | Invoice generator answer key: a duplicate could carry a second problem, a line-sum shift broke whole-rupee totals, and one duplicate overwrote another's source | resolved | 15–30 min |
+| [J-014](#j-014-anthropic-2x-is-built-on-httpx2-not-httpx) | 2026-12-08 | 4 | extractor | `ModuleNotFoundError: No module named 'httpx'`: anthropic 2.18 uses its own `httpx2`, and its exceptions take `httpx2` objects | resolved | 15–30 min |
 
 ## Session log
 
@@ -39,6 +41,7 @@
 | 2026-12-07 (2) | Week 1 complete: datagen (formats, 7 anomaly types, ground truth, malformed rows), ingestion schema, float-free Rust parsers, idempotent `POST/GET /imports`, 100k benchmark (orders 21,490 rows/s, settlements 19,050 rows/s; 0 rows on re-import; 203/203 malformed rows reported). Pushed; CI green. Journal J-002 to J-005. | sqlx 0.9 `SqlSafeStr` (J-003); unexplained server-vs-curl clock gap (J-004) | Week 2: agree the matching approach (stages 1–3, exceptions) before implementing |
 | 2026-12-07 (3) | Week 2 complete: matching schema, pure matcher (stages 1–3, 9 exception kinds), runs API, `recon-eval`, CI eval job (DoD). Measured: 100% precision/recall on synthetic data (small, half-UTR, 100k); 100k run 6.31 s, ~95% of it writing matches. Pushed; CI green. Journal J-006 to J-008. | FK write cost (J-006, deferred); `now()` timestamp bug (J-007) | Week 3: many-to-one matching (stage 4), job runner, 1M benchmark; decide the FK question |
 | 2026-12-08 | Week 3 complete (commits `d2d73f9` … `9d6f052`): generator payout cycles and sweeps, Stage 4 many-to-one matching, background jobs with leases, exception workflow, matches and daily report, COPY import, 1M benchmark and checkpoint decisions 23–26. Measured at 1M: run 96.2 s → 11.9 s; imports 67.8 / 77.9 s → 39.0 / 42.1 s; accuracy 17,109 / 17,109. A harder eval found and fixed a real matcher defect (J-010). Kill test: takeover after the 60 s lease. Pushed; CI [run 48022895742](https://github.com/Rikacious/ledgerloop/actions/runs/48022895742) green. | The collation fix moved nothing end to end; `ON CONFLICT` was the real cost (J-011). Dropping the FKs broke the bench reset's cascade (J-012). | Week 4: the GST invoice extractor (agree the test-set approach and the LLM provider interface first) |
+| 2026-12-08 (2) | Week 4 steps 1–3 and half of step 4 (commits `5bb818a` … `12dd9de`, not pushed): synthetic GST invoice generator (5 layouts, JPEG scans, 6 problems at exact counts, truth JSONL); hand-written GST rules and paise parser with hypothesis tests; LLM extraction pipeline (provider interface, Anthropic provider with structured output, effort and fallbacks, evidence check, cache, rate limit, micro-USD cost, review decision); FastAPI service with `extractor` schema, duplicate-bill unique index, review queue, approve + outbox in one transaction, outbox sender. Decisions 27–31. Tests: 268 Python (14 against a real Postgres), no API key needed. | Answer-key bugs in the generator (J-013); anthropic 2.x uses `httpx2` (J-014). No `ANTHROPIC_API_KEY` on this machine yet: the paid eval (step 6) waits for it and for a spend approval. | Finish step 4: Dockerfile, compose `extractor` service on :8090, end-to-end check. Then step 5 (recon-engine `POST /payables`) and step 6 (eval). |
 
 ---
 
@@ -778,6 +781,106 @@ WEEK REVIEW TEMPLATE
 - **What I'd do differently:**
   - profile the exact production statement before choosing a fix;
   - when dropping a foreign key, search for every path that relied on its cascade, scripts included.
+
+
+### J-013: The invoice generator's answer key had invoices with two problems
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 4
+- **Component:** datagen
+- **Severity:** major (a wrong answer key would make every extractor score wrong)
+- **Time spent:** 15–30 min
+
+**Context**
+Building `datagen-invoices`: GST invoices with exactly `--per-problem` of each of 6 injected rule violations, at most one per invoice, so each review flag has one cause. The test checks every invoice with an independent checker (`_broken_rules` in `tools/datagen/tests/test_invoices.py`).
+
+**Problem**
+The first test run failed three ways, one after another:
+- `AssertionError: assert 50 <= 49`: a clean invoice's round off was +0.50, outside the range my docstring claimed (−0.50 … +0.49). The docstring was wrong, not the code: half-up rounding sends .50 up, so the range is −0.49 … +0.50.
+- `assert {'duplicate_i...ng_tax_split'} == {'duplicate_invoice'}` (invoice_003): a duplicate also charged CGST + SGST on an inter-state supply. `assert (169978567 % 100) == 0`: a `line_sum_mismatch` grand total was no longer whole rupees.
+- After those fixes, `assert set() == {'duplicate_invoice'}` (invoice_010): an invoice labelled duplicate whose bill key appeared nowhere earlier.
+
+**Investigation**
+- Duplicate + wrong split: `_inject` copied the source's supplier and *then* compared `source.inter_state != inv.inter_state`. That compared the invoice with its own new supplier, so it was always equal, and the lines were never regenerated.
+- Whole rupees: the mismatch delta was random paise (`randrange(1_000, 500_000)`), added to both the taxable total and the grand total.
+- invoice_010: printing every invoice with number `000003` showed only one. Problems were assigned one at a time, and the second duplicate picked as its *target* the invoice the first duplicate had copied, rewriting its number.
+
+**Root cause**
+Order-dependent injection. Each problem was applied as it was assigned, so later choices could change invoices that earlier ones depended on. Two smaller slips came with it: a check made after the state it was meant to inspect had changed, and paise-level noise on a total that must be whole rupees.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Choose all problem invoices first, then inject; duplicates copy only invoices outside that set; invoice 0 never chosen | No injection can touch another's source; every duplicate always has a clean source | Needs `count ≥ 6 × per_problem + 1` (now an explicit error) |
+| Keep sequential injection and exclude "sources" from later picks | Small change | Easy to break again; the order still matters |
+| Let the checker tolerate extra problems | — | Defeats the point: one flag per cause |
+
+**Resolution**
+- Problem invoices are chosen up front.
+- The supply type is captured before the supplier changes.
+- The delta is whole rupees (`randrange(10, 5_000) * 100`).
+- The docstring states the round-off range correctly.
+- Asking for more problems than `count − 1` invoices can hold is an error. Before, `count=18, per_problem=3` silently dropped one, which the seed sweep exposed.
+
+Commit `5bb818a`.
+
+**Verification**
+- A sweep of 300 seeds × 2 configurations (600 datasets) found 0 invoices whose checked problems differ from their labels.
+- `test_flags_are_exact_for_any_seed` keeps 40 seeds, including the tightest configuration (every invoice but the first carries a problem), in the suite.
+- The extractor's GST rules then reproduced exactly the injected flags on 5 seeds × 50 invoices (`test_generated_invoices_get_exactly_their_injected_flags`).
+
+**Lesson / interview takeaway**
+An answer key needs its own tests, written independently of the generator. Here an independent checker over many seeds found three bugs in minutes that would otherwise have shown up later as "extractor errors". Make the selection step pure and complete before any mutation, so mutations can't interact.
+
+**AI assistance**
+Claude Code wrote the generator and the checker, and the checker caught Claude's own bugs. The developer chose to record it.
+
+### J-014: anthropic 2.x is built on httpx2, not httpx
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 4
+- **Component:** extractor
+- **Severity:** minor
+- **Time spent:** 15–30 min
+
+**Context**
+Testing how `AnthropicProvider` maps API errors (400/401/404/429/500, connection) to `ProviderError` kinds. The test builds the SDK's exception objects, which need an HTTP request/response.
+
+**Problem**
+```
+ImportError while importing test module '...\tests\test_extract.py'.
+E   ModuleNotFoundError: No module named 'httpx'
+```
+I had assumed the SDK depends on `httpx`, as 0.x versions did.
+
+**Investigation**
+- `uv pip list` showed `anthropic 2.18.0` and `httpx2 2.18.1`, with no `httpx`.
+- `uv.lock` lists anthropic's dependencies as `anyio, docstring-parser, httpx2, jiter, …`.
+- `anthropic/_exceptions.py` does `import httpx2`, and `APIConnectionError(*, request: httpx2.Request)`.
+
+**Root cause**
+The SDK's 2.x line ships its own HTTP client package, `httpx2`. Anything that constructs SDK exception objects has to use its types.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Build the test errors with `httpx2` | Exactly the SDK's own types | The tests import a transitive dependency |
+| Add `httpx` and hope the SDK accepts its objects | — | Different classes; wrong |
+| Mock the exceptions | No HTTP types at all | The `except` clauses wouldn't be exercised with real classes |
+
+**Resolution**
+The tests import `httpx2`, with a comment saying why. The service's own HTTP (the outbox sender, the test client) uses plain `httpx`, added as an explicit dependency in step 4. Commit `2410632`.
+
+**Verification**
+The 6 error-mapping cases pass with real SDK exception classes. 25 extraction tests pass.
+
+**Lesson / interview takeaway**
+Check the installed SDK, not memory. The same rule made me inspect `beta.messages.create`'s signature (`betas`, `fallbacks`, `output_config`) and the `usage.iterations` types before writing the provider.
+
+**AI assistance**
+Claude Code's assumption from older SDK versions; the fix came from reading the installed package.
 
 ---
 
