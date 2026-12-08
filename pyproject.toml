@@ -8,14 +8,19 @@
 #   uv run pytest
 
 [tool.uv.workspace]
-# services/invoice-extractor is added in the week that builds it.
-members = ["tools/datagen", "tools/eval"]
+members = ["tools/datagen", "tools/eval", "services/invoice-extractor"]
 
 [dependency-groups]
 dev = [
+    # invoice-extractor's tests check its GST rules against the invoice generator's answer key.
+    "datagen",
+    "hypothesis>=6.170.33",
     "pytest>=8",
     "ruff>=0.14",
 ]
+
+[tool.uv.sources]
+datagen = { workspace = true }
 
 [tool.ruff]
 target-version = "py311"
@@ -27,7 +32,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
 # Workspace packages are first-party, so their imports get their own block.
-known-first-party = ["datagen", "recon_eval"]
+known-first-party = ["datagen", "recon_eval", "invoice_extractor"]
 
 [tool.pytest.ini_options]
 testpaths = ["tools", "services"]

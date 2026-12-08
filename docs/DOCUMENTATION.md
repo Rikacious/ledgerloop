@@ -579,16 +579,41 @@ The backoff schedule is unit-tested with jitter off, and at both ends of the jit
 
 ### 7.8 GST validation rules
 
-<!-- TODO: Complete the table as rules are implemented. -->
+The LLM only *reads* the invoice. Whether the invoice is a valid GST invoice is decided by hand-written, tested Python in `services/invoice-extractor/src/invoice_extractor/gst/`. A model can't be unit-tested, and a rule like "tax = taxable × rate" has one right answer.
+
+`validate(invoice) -> list[RuleResult]` runs every rule and returns one result per rule: `rule`, `passed`, `detail` (in words), and `delta_paise`, the money at stake where there is a figure. Each rule is independent, so a reviewer sees all problems at once, and an invoice with one defect fails exactly one rule. The input is already parsed to integer paise (`gst/money.py`, below); GST rates are integer **basis points** (18% = 1800), so fractional rates such as 0.25% and 1.5% stay integers too.
 
 | Rule | Why it matters | How it is checked |
 |---|---|---|
-| GSTIN format and check character | | |
-| State code valid | | |
-| CGST + SGST vs IGST by place of supply | | |
-| Line items sum to total | | |
-| Tax = taxable value × rate (± tolerance) | | |
-| Invoice number ≤ 16 chars, unique per supplier per FY | | |
+| `supplier_gstin`, `buyer_gstin`: format and check character | A mistyped or invented GSTIN means the buyer can't claim input tax credit: the supplier's return won't show the invoice under the buyer's GSTIN. | Uppercase, spaces removed; 15 characters matching `99AAAAA9999A9Z9` (state, PAN, entity number 1–9/A–Z, `Z`, check); the check character recomputed with the GSTN mod-36 algorithm. Any single-character typo changes the check character (property test). |
+| `state_code` | The state decides which tax heads apply; an unknown code means a misread or a fake GSTIN. | The two GSTIN state prefixes and the printed place of supply must be in the code table (01–38, 97, 99). |
+| `tax_heads`: CGST + SGST vs IGST | Wrong heads send tax to the wrong government; the buyer can't use the credit until the supplier issues a corrected invoice. | Intra-state when the supplier's GSTIN state = place of supply: CGST + SGST, no IGST. Otherwise IGST only. If no place of supply is printed, the buyer's GSTIN state is used (goods delivered to the buyer). `delta_paise` = the tax charged under the wrong heads. |
+| `line_sum`: line items sum to total | A total that doesn't match its lines means a typo or a tampered total, and the amount payable is in doubt. | Σ line taxable = taxable total, **exactly**; the same for CGST, SGST and IGST when the lines print them. Both sides are printed by the supplier from the same numbers, so there is no rounding excuse. |
+| `line_tax`: tax = taxable × rate (± tolerance) | Over-charged tax is cash out of the buyer's pocket until the credit is claimed, and an under-charge is a liability later. | Per line and per head: CGST = SGST = round(taxable × rate / 2) intra-state, IGST = round(taxable × rate) inter-state, half up to the paisa; **±1 paisa** allowed per head, so suppliers that truncate or round half-to-even pass. Lines are judged on the heads they actually charge, so a wrong split is `tax_heads`' finding only. If no line prints tax, the invoice's tax total is compared with the lines' implied tax, ±1 paisa per line per head. |
+| `grand_total` | The amount to pay. | taxable + tax + round off = grand total **exactly**, and \|round off\| ≤ ₹1. With no round off printed, \|grand total − (taxable + tax)\| ≤ ₹1. |
+| `invoice_no`: ≤ 16 characters | CGST Rules, rule 46(b): a serial number of at most 16 characters, using letters, digits, `-` and `/`. | Length after trimming, then the allowed characters. |
+| `duplicate_invoice`: unique per supplier per FY | The same bill paid twice. | Not in `validate`: it needs the other invoices. Key = (supplier GSTIN, financial year, invoice number with case and spaces ignored); the database enforces it with a unique index (§6). `INV/26-27/0042` and `inv/26-27/0042` are one bill; `INV-26-27-0042` is another. FY runs April–March: 31 Mar 2027 is in 2026-27. |
+
+**Not checked:**
+- the rate against the HSN code;
+- the rate against the slab structure in force on the invoice date. From 22 Sept 2025 most goods moved to 5% / 18% / 40%, and the generator still uses 12% and 28%;
+- e-invoice IRN / QR codes;
+- reverse charge;
+- the buyer GSTIN being *ours*.
+
+**Money parsing** (`gst/money.py`):
+- `parse_rupees` mirrors recon-engine's `money::parse_rupees` rule for rule, and the tests reuse the Rust cases:
+  - optional sign; Western or Indian grouping (commas checked: first group 1–3 digits, middle 2 or 3, last 3); 0–2 decimals;
+  - no exponents; anything over `i64` rejected;
+  - non-ASCII digits rejected (Python's `isdigit` would accept `١٢٣`).
+- `parse_amount` also strips what invoices print around amounts: `₹`, `Rs.`, `INR`, a trailing `/-`, with the sign before or after the mark.
+- `parse_rate_bp` reads `18%`, `0.25`, `12.5 %` into basis points.
+
+**Tests** (`services/invoice-extractor/tests`):
+- worked examples for every rule, with the arithmetic in the docstrings;
+- hypothesis: 300 random valid invoices (1–10 lines, intra- and inter-state, 10 rates including 0) pass every rule, and 300 single mutations each fail exactly the rule they target;
+- the invoice generator's answer key: for 5 seeds × 50 invoices, built from the *printed text* through the parser, every invoice gets exactly its injected flags;
+- breaking the code on purpose (tolerance set to 10¹², or the check character ignored) fails 8 tests each.
 
 ### 7.9 Payables integration
 
@@ -1189,6 +1214,7 @@ Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed 
 
 - **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
 - **The invoice test set is synthetic only** (decision 27): no real invoice has been through the extractor. Real invoices have handwriting, stamps, logos, multi-column templates and poor photos that the generator's 5 layouts and simulated scans don't cover.
+- **GST rates are not checked against HSN codes or the date's slab structure** (§7.8): an invoice charging 12% on an item that has been at 5% since the September 2025 rate changes passes, as long as its arithmetic is right. The generator itself still uses the older 12% and 28% slabs.
 - **Contract rates are constants** mirrored between `tools/datagen` and `recon/rules.rs`; a per-merchant contracts table would replace both.
 - **`duplicate_refund` trusts the orders export:** a genuine refund newer than the export looks like a duplicate.
 - **Stage 2 fallback is O(batches × bank rows)**; fine at a few batches per day, needs an interval index if that grows a lot.
