@@ -1044,6 +1044,26 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - Job 1 ended `succeeded` with `attempts` 2; from enqueue to success it took 72.9 s.
 - A crash therefore costs at most one lease, plus a re-run from scratch.
 
+**List endpoints at 1M orders** (M1, 2026-12-08)
+- **Setup:** the same `ledgerloop_bench` data, run 2 (995,151 order matches, 17,109 exceptions), release API on port 8082.
+- **Timing:** `curl` `time_total`, 3 calls each, page size 50. Query plans come from `EXPLAIN ANALYZE` of the endpoint's SQL in `psql`.
+
+| Call | Time (3 calls) | Plan |
+|---|---|---|
+| `GET /exceptions?run_id=2` | 6–12 ms | index-only scan on `(run_id, id)`, 0.3 ms |
+| `GET /exceptions?…&kind=batch_mismatch` (10 of 17,109) | 9–10 ms | seq scan of `exceptions`, 6 ms |
+| `GET /exceptions?…&status=resolved` (none) | 16–19 ms | seq scan + hash join with `exception_states`, 12 ms |
+| `GET /matches?type=order` | 6–10 ms | index scan on `(run_id, order_id)`, 0.4 ms |
+| `GET /matches?type=order&date_from=date_to=2026-11-01` (first day) | 4–11 ms | |
+| `GET /matches?type=order&date_from=date_to=2026-11-30` (last day) | **230–320 ms** | walks the matches in `order_id` order until it reaches the last day's orders: 685 ms in `EXPLAIN ANALYZE` |
+| `GET /matches?type=batch` | 4–6 ms | |
+| `GET /reports/daily` (all 30 days) | **405–527 ms** | aggregates all 1M settlement lines by batch on every call |
+| `GET /reports/daily?date=2026-11-15` | 165–169 ms | same aggregation, one day kept |
+
+- **No index added.** The seq scans on `exceptions` read only 17k rows and cost 6–12 ms.
+- An index on `orders (business_date)` was tried in a rolled-back transaction: the last-day query still took 510 ms (a mid-month range 132 ms), because the keyset order (`ORDER BY m.order_id`) decides the plan. Not added.
+- **Known slow spots:** a date filter on a late day of a long run, and the daily report's full aggregation. Both are under 0.6 s at 1M orders. If they ever matter, the fix is to store the batch totals per run when it is written, not to add an index (§16).
+
 **Accuracy, week 3** (M1, 2026-12-08; matcher with pass order A → B → Stage 4 → C, decision 22). Each scenario was run by `scripts/eval_smoke.sh` against a debug build (`ROLE=all`) on a freshly created, empty database. All three use 5,000 orders over 60 days with seed 11; only the generator flags differ.
 
 | Scenario (`DATAGEN_ARGS`) | Batches / sweeps | Anomalies found | batch_mismatch | Batch → bank grouping (vs `payouts.csv`) | Auto-match rate |
@@ -1110,6 +1130,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - **Workflow:** any status may follow any other (no state machine); there are no users or permissions yet, so `assignee` is free text. A key whose amount changes between runs (say, a larger shortfall) keeps its status: resolving it once hides a later, bigger version of the same problem.
 - **Daily report** reads orders and lines from the current tables rather than the run's snapshot, so imports after the run skew it until the next run.
 - **Jobs:** workers poll (1 s when idle) rather than using `LISTEN/NOTIFY`; each worker runs one job at a time; finished jobs are never deleted (no retention yet); `peak_rss_kb` is per process, not per job, and Linux-only. A worker that lost its lease still finishes its computation before its write is refused: wasted work, never wrong data.
+- **Two read paths scan at 1M orders** (§13): `GET /matches?type=order` filtered to a late business day (230–320 ms) and `GET /reports/daily` (405–527 ms), which re-aggregates all settlement lines per call. Storing per-run batch and per-day totals at write time would make both cheap.
 - **The matcher holds a whole run in memory** (decision 26): ~980 MB peak at 1M orders over 30 days. Per-business-day windows would bound it, at the cost of handling settlement lag and sweeps across window edges.
 - **Imports of one kind run one at a time** (decision 25). Many merchants uploading at once would queue behind each other; a lock per (kind, merchant) would fix that once there are merchants.
 - **`order_settlement_matches` has no foreign keys** (decision 23): its integrity relies on the matcher being the only writer and on nothing deleting runs or input rows.
