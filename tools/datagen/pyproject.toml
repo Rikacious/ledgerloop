@@ -3,10 +3,15 @@ name = "datagen"
 version = "0.1.0"
 description = "Synthetic orders, settlements and bank statements with injected anomalies and ground truth"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "pillow>=13.0.0",
+    "pypdfium2>=5.15.2",
+    "reportlab>=5.1.3",
+]
 
 [project.scripts]
 datagen = "datagen.cli:main"
+datagen-invoices = "datagen.invoices.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

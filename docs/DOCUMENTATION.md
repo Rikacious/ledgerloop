@@ -858,7 +858,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 
 ## 12. Evaluation methodology
 
-<!-- TODO (week 4): how the invoice test set was built (synthetic + masked real). -->
+<!-- TODO (week 4, step 6): invoice extraction scoring (field accuracy, review rate, calibration). The invoice test set is described in §12.2. -->
 
 **Reconciliation accuracy** (`tools/eval`, run as `uv run recon-eval`). It scores a run's exceptions against the generator's `ground_truth.csv`, reading the exceptions through the API (decision 15).
 
@@ -964,6 +964,61 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - payout cycles: each line is in the batch of its time-of-day slot; every non-zero batch appears in exactly one `payouts.csv` row whose amount is the sum of its batches (± the injected mismatch);
 - sweeps: 2–4 batches, no UTR, within 2 days, dated on the latest batch, never a mismatched batch; the count equals round(rate × candidates); orders, lines, batches and ground truth unchanged.
 
+### 12.2 Synthetic GST invoice generator (`datagen-invoices`)
+
+The invoice test set for the extractor is **simulated** (decision 27): fictional suppliers, random PAN bodies, synthetic amounts. It is seeded and byte-identical for the same arguments.
+
+```sh
+uv run datagen-invoices --out data/invoices
+#   [--count 50] [--seed 7] [--per-problem 3] [--scan-rate 0.2] [--start-date 2026-10-01] [--days 90]
+```
+
+It is a separate command from `datagen` because none of the order/settlement flags apply to it. The code is in `tools/datagen/src/datagen/invoices/`.
+
+**Model:**
+
+| Aspect | Value |
+|---|---|
+| Parties | 12 fictional suppliers in 10 states (3 in Maharashtra, so intra-state supplies occur) and one fixed buyer in Maharashtra (27). Place of supply = the buyer's state. |
+| GSTIN | `state code + PAN + entity number + Z + check character`. The PAN body is random (4th letter C for a company, F for a firm or LLP); the check character uses the GSTN mod-36 algorithm, tested against 5 published GSTINs. |
+| Lines | 1–8 per invoice (15–26 for the two-page layout); items with real HSN/SAC codes at 5 / 12 / 18 / 28%; taxable = qty × unit price. |
+| Tax and rounding | Per line, half up to the paisa: intra-state CGST = SGST = round(taxable × rate / 200), so each half is rounded separately; inter-state IGST = round(taxable × rate / 100). Printed totals are the sums of the lines. The grand total is rounded to the rupee, half up, and the difference is printed as *Round off*, between −₹0.49 and +₹0.50. |
+| Invoice numbers | 4 styles (`INV/26-27/0042`, `SG-2627-00042`, `000042`, `T26270042`), all ≤ 16 characters. |
+| Dates | Uniform over `--days` from `--start-date`. |
+| Layouts | 5, chosen uniformly: `classic` (DD/MM/YYYY), `minimal` (DD-MM-YYYY, no digit grouping), `two_column` (named month, `07 Nov 2026`), `landscape` (A4 landscape), `long` (DD.MM.YYYY, line table split over two pages). Amounts use Indian grouping (`1,23,721.00`) except in `minimal`. Helvetica has no ₹ glyph, so the invoices say "Amounts in INR" instead of printing ₹. |
+| Scans | `--scan-rate` of single-page invoices (default 20%) are delivered as JPEGs: page 1 rendered at 110–150 dpi, greyscale, rotated ±3°, speckle noise, a slight blur, JPEG quality 55–75. Each scan draws from its own random stream (seed, file number). |
+| PDFs | reportlab in `invariant` mode (no timestamps or random IDs), so the bytes depend only on the invoice. |
+
+**Injected problems** (the review-flag answer key). Exactly `--per-problem` invoices of each type, at most one problem per invoice, so every flag has one cause:
+
+| Problem | What is printed | Rule it breaks (§7.8) |
+|---|---|---|
+| `bad_gstin_check` | the supplier's GSTIN with a wrong check character | GSTIN check character |
+| `wrong_tax_split` | an inter-state supply charged CGST + SGST | CGST + SGST vs IGST |
+| `line_sum_mismatch` | the taxable total (and grand total) off by ₹10–₹5,000, in whole rupees | lines sum to total |
+| `tax_rate_mismatch` | one line's tax ₹5–₹500 above taxable × rate; totals follow the lines | tax = taxable × rate |
+| `invoice_no_too_long` | a 22-character number (`INV/2026-27/LKO/123456`) | invoice number ≤ 16 characters |
+| `duplicate_invoice` | the supplier, number and FY of an earlier, clean invoice | unique per supplier per FY |
+
+Each injected problem leaves every other rule intact. For example, a line-sum mismatch also moves the grand total, so the grand-total check still passes and only one flag is expected. All problem invoices are chosen before any is injected, and invoice 1 is always clean, so a duplicate always copies an invoice that stays clean. This needs `count ≥ 6 × per_problem + 1`.
+
+**`invoices_truth.jsonl`**, one JSON object per file:
+- `file`, `media_type`, `layout`, `pages`, `problems`;
+- `invoice_no`, `invoice_date` (ISO) and `invoice_date_text` (as printed), `financial_year`;
+- `supplier` and `buyer` (name, GSTIN, address, state code), `place_of_supply`, `supply_type`;
+- `lines` (description, HSN, qty, rate, then unit price, taxable, CGST, SGST and IGST);
+- `totals` (taxable, CGST, SGST, IGST, round off, grand total).
+
+Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed string and its integer value. The record holds what is *printed*, including the wrong value on a problem invoice, because that is what a correct extraction returns; the rules then have to flag it.
+
+**Tests** (`tools/datagen/tests/test_invoices.py`):
+- the check character matches the 5 known GSTINs; a wrong check character is always wrong;
+- an independent checker finds exactly the injected problems on every invoice, for the default config and a tight one (every invoice but the first carries a problem) over 40 seeds;
+- exact counts per problem;
+- every invoice adds up: taxable + tax + round off = grand total, a whole number of rupees;
+- all 5 layouts occur, two-page invoices are never scanned, and the printed text parses back to the recorded paise;
+- byte-identical files for the same seed; different files for a different seed.
+
 ## 13. Results
 
 <!-- MEASURED NUMBERS ONLY. Label simulated datasets as simulated. -->
@@ -976,6 +1031,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | Re-import of the same file | **0 new rows** for all 3 files; `200`, `duplicate_file: true`; 0.004–0.067 s | same | same request repeated | M1 | 2026-12-07 |
 | Malformed rows reported | **203 / 203**: reported line numbers identical to `malformed.csv` (100 orders, 103 settlements) | same | `GET /imports/{id}?limit=10000` compared with `malformed.csv` | M1 | 2026-12-07 |
 | Data generation, 100k orders | 1.9 s (5 files, 1,715 anomalies) | same | `uv run datagen --orders 100000 --days 30 --seed 42 --out data/bench-100k` | M1 | 2026-12-07 |
+| Invoice generation, 50 invoices | 2.06 s wall, including `uv run` startup (43 PDFs, 7 JPEG scans, 18 injected problems, 996 KB) | Simulated: `datagen-invoices` defaults, seed 7 | `time uv run datagen-invoices --out data/invoices` | M1 | 2026-12-08 |
 
 **Machine M1:**
 - AMD Ryzen 7 7840HS (8 cores / 16 threads), 15.3 GB RAM, Samsung NVMe SSD, Windows 11 (10.0.26300).
@@ -1116,6 +1172,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 24 | `COLLATE "C"` on the machine-identifier columns (`order_id`, `txn_id`, `account_ref`, `exception_key`) | Keep the database collation (`en_US.utf8`); `COLLATE "C"` for the whole database | Byte comparison is the correct meaning for ids and matches Rust's sort order. It was measured ~5× faster for the unique index in isolation (J-009). **But end to end it made no measurable difference** (100k 5.73–5.94 s vs 5.72 s; 1M 66.7 s vs 67.8 s), because `ON CONFLICT` and the `import_id` FK dominated (J-011). Kept for correctness, not speed. | 2026-12-08 |
 | 25 | Import dedup with `DISTINCT ON` + `NOT EXISTS` instead of `ON CONFLICT DO NOTHING`, under a per-kind `pg_advisory_xact_lock` | Keep `ON CONFLICT` (no lock needed); drop the `import_id` FK too | **Measured:** the 1M orders insert went from 56–59 s to 32 s, and the 1M imports from 66.7 / 76.3 s (with decision 24 alone) to 39.0 / 42.1 s; at 100k, 5.72 / 6.56 s became 3.29 / 4.15 s. The price is that imports of one kind run one at a time, which is fine for a few uploads a day per merchant. The lock makes the anti-join race-free (tested); the unique indexes remain as the final guard. The `import_id` FK (~26 s per 1M rows) stays by the developer's choice. | 2026-12-08 |
 | 26 | The matcher keeps loading a whole run into memory: no batching | Process per IST business-day window, with overlap for settlement lag and sweeps | **Measured:** peak RSS 979,820 kB (`VmHWM`) for 1M orders over 30 days, about 1 KB per order, and it grows linearly. 1M orders a month is far above the target merchant's volume. Windowing adds edge cases (lag, sweeps across days) for no measured need; it is recorded as future work. | 2026-12-08 |
+| 27 | The invoice test set is synthetic only for week 4: 50 generated invoices in 5 layouts, 20% of single-page ones degraded to JPEG scans, with 6 GST rule violations injected at exact counts (§12.2) | Add ~10 real invoices with personal data masked; synthetic PDFs only, no scans | Synthetic data gives an exact answer key for every field and every flag, and needs no masking. The scans stand in for some real-world mess (resolution, skew, noise). Known gap: real invoices vary in ways a generator doesn't (handwriting, stamps, odd templates), so accuracy on them is unmeasured (§16) | 2026-12-08 |
 
 ## 15. Security and privacy
 
@@ -1131,6 +1188,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 <!-- TODO: Honest limits (CSV only, synthetic data, single tenant…) and next steps (live gateway APIs, double-entry ledger, Tally export…). -->
 
 - **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
+- **The invoice test set is synthetic only** (decision 27): no real invoice has been through the extractor. Real invoices have handwriting, stamps, logos, multi-column templates and poor photos that the generator's 5 layouts and simulated scans don't cover.
 - **Contract rates are constants** mirrored between `tools/datagen` and `recon/rules.rs`; a per-merchant contracts table would replace both.
 - **`duplicate_refund` trusts the orders export:** a genuine refund newer than the export looks like a duplicate.
 - **Stage 2 fallback is O(batches × bank rows)**; fine at a few batches per day, needs an interval index if that grows a lot.
