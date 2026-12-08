@@ -17,7 +17,8 @@ const MAX_PAGE: i64 = 10_000;
 #[serde(deny_unknown_fields)]
 pub struct MatchParams {
     run_id: Option<i64>,
-    /// `order` (orders ↔ payment lines) or `batch` (batches ↔ bank rows).
+    /// `order` (orders ↔ payment lines), `batch` (batches ↔ bank rows) or `payable`
+    /// (payables ↔ bank debits).
     #[serde(rename = "type")]
     kind: String,
     date_from: Option<NaiveDate>,
@@ -37,15 +38,18 @@ pub async fn matches(
         to: params.date_to,
     };
     let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let numeric_after = || match params.after.as_deref() {
+        None => Ok(0),
+        Some(a) => a
+            .parse::<i64>()
+            .map_err(|_| ApiError::Unprocessable(format!("invalid cursor {a:?}"))),
+    };
     let page = match params.kind.as_str() {
         "order" => {
-            let after = match params.after.as_deref() {
-                None => 0,
-                Some(a) => a
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("invalid cursor {a:?}")))?,
-            };
-            reports::order_matches(&state.pool, run_id, dates, after, limit).await?
+            reports::order_matches(&state.pool, run_id, dates, numeric_after()?, limit).await?
+        }
+        "payable" => {
+            reports::payable_matches(&state.pool, run_id, dates, numeric_after()?, limit).await?
         }
         "batch" => {
             let after = params.after.as_deref().unwrap_or("");
@@ -53,7 +57,7 @@ pub async fn matches(
         }
         other => {
             return Err(ApiError::Unprocessable(format!(
-                "unknown type {other:?}; expected order or batch"
+                "unknown type {other:?}; expected order, batch or payable"
             )));
         }
     };

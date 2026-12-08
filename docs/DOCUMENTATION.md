@@ -74,7 +74,7 @@ Week 3:
 - Many-to-one matching (Stage 4): a bank credit without a UTR that pays several settlement batches is matched by day totals, then by an exact subset-sum that must have exactly one solution ([§7.3](#73-many-to-one-settlement-matching)).
 - Background jobs: `POST /reconciliations` queues a reconciliation that a worker process runs; `GET /jobs/{id}` reports its status and result. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold leases renewed by heartbeats, retry with exponential backoff, and recover runs left behind by a crashed worker ([§7.6](#76-background-jobs)).
 - Exception workflow: `GET /exceptions` (filter by run, kind and status), `PATCH /exceptions/{id}` (status, assignee, note) with an event history. A status belongs to the stable `exception_key`, so "resolved" carries over to later runs ([§7.5](#75-exceptions-workflow)).
-- `GET /matches` (order and batch matches of a run) and `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) ([§8](#8-api-reference)).
+- `GET /matches` (order, batch and payable matches of a run) and `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) ([§8](#8-api-reference)).
 - Scale, measured at 1M orders (§13):
   - imports load with `COPY` through a staging table and skip duplicates with an anti-join under a per-kind lock: 39.0 s for 1,001,000 orders;
   - a full reconciliation takes 11.9 s (median of 3), with ~980 MB peak memory;
@@ -292,6 +292,15 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 **Payables** (migration `20261208180000_payables.sql`, §7.9): `payables (id, supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, taxable_paise, source_invoice_id, received_at)`. `taxable_paise` (migration `20261209090000_payables_taxable.sql`) is the value before GST, which TDS is deducted on (§7.10). It is nullable, because payables sent before the extractor included it have none, and CHECKed `0 ≤ taxable ≤ total`. `payables_bill_key` is UNIQUE on `(supplier_gstin, financial_year, invoice_no)`, the same bill key as the extractor's `invoices_bill_key`. CHECKs: the GSTIN format, `invoice_no` normalised (`^[A-Z0-9/-]{1,16}$`), FY shaped `YYYY-YY`, `total_paise ≥ 0`. The three key columns use the byte collation (decision 24). `source_invoice_id` is `extractor.invoices.id` with no foreign key: the two services do not share tables. Ids can have gaps: an `INSERT … ON CONFLICT DO NOTHING` that finds the bill already present still uses up an identity value.
 
 **Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so a status or note carries from one run to the next (§7.5). Deleting a run cascades to its batch matches and exceptions, but not to its order matches, which have no foreign keys (decision 23).
+
+**Payable matching** (migration `20261209100000_payable_matching.sql`, §7.10):
+- `payable_matches (run_id, payable_id, bank_transaction_id, method reference|amount|tds|combined, paid_paise, tds_rate_bp)`:
+  - unique on `(run_id, payable_id)`;
+  - the partial unique index `payable_matches_run_bank_row_single_key` on `(run_id, bank_transaction_id) WHERE method <> 'combined'`, so only a combined payment may repeat a debit;
+  - `tds_rate_bp` is one of 10, 100, 200 or 1000, required for `tds` and allowed for `reference` (a payment by reference made net of TDS);
+  - foreign keys to the run (cascade), the payable and the bank row.
+- `exceptions` gains `payable_id` (FK to `payables`) and the kinds `overdue_payable`, `payment_mismatch`, `duplicate_payment` and `unexplained_debit`.
+- `recon_runs` gains `payables_matched` and `payables_unmatched`.
 
 **Indexes:** the unique keys above, plus `import_errors (import_id, line_no)` for listing errors and `exceptions (run_id, id)` for paging a run's exceptions. The week 3 migrations add `jobs (status, run_after)`, `recon_runs (job_id)`, `exception_events (exception_key, id)` and the partial unique index on `batch_bank_matches`. The matcher reads whole tables into memory (decision 12), so it needs no lookup indexes. The list endpoints were measured at 1M orders; no further index was added, because none helped (§13).
 
@@ -821,7 +830,7 @@ A `404` is retried because the compose check found it: before recon-engine had `
 
 ### 7.10 Payable matching
 
-<!-- TODO (week 5 step 4/5): storage and API of payable matches; measured results. -->
+<!-- TODO (week 5 step 5): accuracy measured on the generated test set. -->
 
 Stage 5 of the matcher (`services/recon-engine/src/recon/payable_match.rs`, decisions 32–34). It pairs approved payables (§7.9) with the bank debits that pay them, inside the same reconciliation run and snapshot as stages 1–4. Like the rest of the matcher, it is a pure function: rows in, matches and exceptions out.
 
@@ -871,6 +880,15 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 - the overdue boundary day;
 - debits before the invoice date, and gateway debits;
 - independence from input order.
+
+**Storage:** the run loads payables in the same `REPEATABLE READ` snapshot as the other inputs (§7.6). The matches go to `payable_matches` in the run's write transaction, and the exceptions to `exceptions`, the same way as stages 1–4 (§6).
+
+**End to end** (`tests/payable_matching.rs`, on the committed fixture `tests/fixtures/payments`: `datagen-payments --count 120 --per-anomaly 4 --seed 5`):
+- import the statement, post the 120 payables, run a reconciliation;
+- every match equals the answer key: the same method and the same debit for every payable that should match, and nothing for the others;
+- the exceptions are exactly the 16 injected ones (4 of each kind), with their amounts;
+- a second run has the same exception keys;
+- `/matches?type=payable` pages and filters by date.
 
 ## 8. API reference
 
@@ -1007,9 +1025,17 @@ curl -X PATCH -H "Content-Type: application/json" \
      http://localhost:8080/exceptions/42
 ```
 
-**`GET /matches?type=order|batch`** lists a run's matches (`run_id` defaults to the latest succeeded run; optional `date_from`, `date_to`; `limit`; cursor `after` / `next_after`).
+**`GET /matches?type=order|batch|payable`** lists a run's matches (`run_id` defaults to the latest succeeded run; optional `date_from`, `date_to`; `limit`; cursor `after` / `next_after`).
 - `order` rows: `id` (the order's row id, also the cursor), `order_id`, `business_date`, `amount_paise`, `payment_id`, `method` (`payment_id` or `order_ref`), and the line's `txn_id`, `settlement_id`, `settled_on` and `gross_paise`. Dates filter on `business_date`.
 - `batch` rows: `settlement_id` (the cursor), `method` (`utr`, `amount_window`, `amount_tolerance`, `day_total`, `subset_sum`), `batch_net_paise`, `bank_transaction_id`, `value_date`, `bank_ref` and `bank_amount_paise`. A sweep appears once per batch it paid, with the same bank row. Dates filter on the bank `value_date`.
+- `payable` rows (§7.10):
+  - `payable_id` (the cursor), `supplier_gstin`, `supplier_name`, `invoice_no`, `invoice_date` and `total_paise`;
+  - `method` (`reference`, `amount`, `tds`, `combined`) and `tds_rate_bp`;
+  - the debit's `bank_transaction_id`, `value_date` and `bank_ref`, and `paid_paise` (the whole debit).
+
+  A combined payment appears once per payable it paid. Dates filter on the debit's `value_date`.
+
+Run summaries (`GET /recon-runs/{id}`, and a job's result) also report `payables_matched` and `payables_unmatched`. Exceptions carry `payable_id` for the stage 5 kinds.
 
 **`GET /reports/daily`** (`run_id`, and `date` or `date_from` / `date_to`) returns `{run_id, as_of, days: [...]}`, one entry per IST day, oldest first:
 - `orders: {matched, eligible}` by business day. An order is eligible if it was matched, or if its T+3 grace period ended by the run's `as_of`; orders still inside it can't be judged yet;

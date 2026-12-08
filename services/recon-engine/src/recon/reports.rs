@@ -40,11 +40,31 @@ pub struct BatchMatchRow {
     pub bank_amount_paise: i64,
 }
 
+/// A payable and the debit that paid it (stage 5, §7.10). A combined payment appears once
+/// per payable, with the same `bank_transaction_id` and `paid_paise`.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PayableMatchRow {
+    /// `payables.id`; also the paging cursor for this type.
+    pub payable_id: i64,
+    pub supplier_gstin: String,
+    pub supplier_name: String,
+    pub invoice_no: String,
+    pub invoice_date: NaiveDate,
+    pub total_paise: i64,
+    pub method: String,
+    pub tds_rate_bp: Option<i32>,
+    pub bank_transaction_id: i64,
+    pub value_date: NaiveDate,
+    pub bank_ref: Option<String>,
+    pub paid_paise: i64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum MatchRows {
     Order(Vec<OrderMatchRow>),
     Batch(Vec<BatchMatchRow>),
+    Payable(Vec<PayableMatchRow>),
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +151,44 @@ pub async fn batch_matches(
         run_id,
         kind: "batch",
         matches: MatchRows::Batch(rows),
+        next_after,
+    })
+}
+
+/// Payable matches of a run, by `payables.id`, optionally limited to bank value dates in
+/// `dates`.
+pub async fn payable_matches(
+    pool: &PgPool,
+    run_id: i64,
+    dates: DateRange,
+    after: i64,
+    limit: i64,
+) -> Result<MatchPage, sqlx::Error> {
+    let mut rows: Vec<PayableMatchRow> = sqlx::query_as(
+        "SELECT m.payable_id, p.supplier_gstin, p.supplier_name, p.invoice_no, p.invoice_date,
+                p.total_paise, m.method, m.tds_rate_bp, m.bank_transaction_id, b.value_date,
+                b.ref_no AS bank_ref, m.paid_paise
+         FROM payable_matches m
+         JOIN payables p ON p.id = m.payable_id
+         JOIN bank_transactions b ON b.id = m.bank_transaction_id
+         WHERE m.run_id = $1 AND m.payable_id > $2
+           AND ($3::date IS NULL OR b.value_date >= $3)
+           AND ($4::date IS NULL OR b.value_date <= $4)
+         ORDER BY m.payable_id
+         LIMIT $5",
+    )
+    .bind(run_id)
+    .bind(after)
+    .bind(dates.from)
+    .bind(dates.to)
+    .bind(limit + 1)
+    .fetch_all(pool)
+    .await?;
+    let next_after = next_cursor(&mut rows, limit, |r| r.payable_id.to_string());
+    Ok(MatchPage {
+        run_id,
+        kind: "payable",
+        matches: MatchRows::Payable(rows),
         next_after,
     })
 }

@@ -322,3 +322,86 @@ async fn payables_are_unique_per_bill_and_checked(pool: PgPool) {
         "payables_taxable_paise_check"
     );
 }
+
+/// Stage 5: a debit pays one payable per run unless the payment is combined, and a TDS match
+/// must say which rate.
+#[sqlx::test]
+async fn payable_matches_share_a_debit_only_when_combined(pool: PgPool) {
+    let run_id = new_run(&pool).await;
+    let import = new_import(&pool, "bank", Some("ACC-PAY-01")).await;
+    let bank_id: i64 = sqlx::query_scalar(
+        "INSERT INTO bank_transactions (import_id, account_ref, txn_date, value_date,
+             narration, debit_paise, balance_paise, row_fingerprint)
+         VALUES ($1, 'ACC-PAY-01', '2026-10-20', '2026-10-20', 'NEFT DR-X', 300, 0,
+                 sha256('debit'))
+         RETURNING id",
+    )
+    .bind(import)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut payables = Vec::new();
+    for no in ["P-1", "P-2", "P-3"] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO payables (supplier_gstin, supplier_name, invoice_no, invoice_date,
+                                   financial_year, total_paise, source_invoice_id)
+             VALUES ('27AAPFU0939F1ZV', 'S', $1, '2026-10-17', '2026-27', 100, 1)
+             RETURNING id",
+        )
+        .bind(no)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        payables.push(id);
+    }
+    let pay = |payable: i64, method: &'static str, rate: Option<i32>| {
+        sqlx::query(
+            "INSERT INTO payable_matches (run_id, payable_id, bank_transaction_id, method,
+                                          paid_paise, tds_rate_bp)
+             VALUES ($1, $2, $3, $4, 300, $5)",
+        )
+        .bind(run_id)
+        .bind(payable)
+        .bind(bank_id)
+        .bind(method)
+        .bind(rate)
+    };
+    pay(payables[0], "combined", None)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pay(payables[1], "combined", None)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pay(payables[2], "amount", None)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let second = pay(payables[2], "combined", None).execute(&pool).await;
+    assert_eq!(
+        violated(second.unwrap_err()),
+        "payable_matches_run_payable_key"
+    );
+    sqlx::query("DELETE FROM payable_matches WHERE payable_id = $1")
+        .bind(payables[2])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let no_rate = pay(payables[2], "tds", None).execute(&pool).await;
+    assert_eq!(
+        violated(no_rate.unwrap_err()),
+        "payable_matches_tds_method_has_rate"
+    );
+    pay(payables[2], "amount", None)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // That debit is now used by one one-to-one match; a second one-to-one use is refused.
+    let err = sqlx::query("UPDATE payable_matches SET method = 'reference' WHERE payable_id = $1")
+        .bind(payables[1])
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(violated(err), "payable_matches_run_bank_row_single_key");
+}

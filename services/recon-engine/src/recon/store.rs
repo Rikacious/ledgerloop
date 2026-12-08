@@ -3,9 +3,9 @@
 //! directly and the `reconcile` background job (`crate::jobs`) calls it with its job id.
 //!
 //! Flow:
-//! 1. Load all three inputs in one `REPEATABLE READ, READ ONLY` transaction, so orders,
-//!    settlement lines and bank rows come from the same snapshot even if an import commits
-//!    meanwhile.
+//! 1. Load all four inputs in one `REPEATABLE READ, READ ONLY` transaction, so orders,
+//!    settlement lines, bank rows and payables come from the same snapshot even if an import
+//!    or a `POST /payables` commits meanwhile.
 //! 2. Record the run as `running`.
 //! 3. `reconcile` in `spawn_blocking` (CPU-bound; it must not stall the async runtime).
 //! 4. One transaction: matches and exceptions in UNNEST batches, counts, status
@@ -19,8 +19,8 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::model::{
-    BankRow, BatchMatch, Exception, ExceptionKind, Input, Order, OrderMatch, Output,
-    SettlementLine, TxnType,
+    BankRow, BatchMatch, Exception, ExceptionKind, Input, Order, OrderMatch, Output, PayableMatch,
+    PayableRow, SettlementLine, TxnType,
 };
 use super::reconcile;
 use super::rules::Tolerances;
@@ -62,6 +62,8 @@ pub struct RunSummary {
     pub bank_rows_unmatched: i32,
     pub subset_cap_exceeded: i32,
     pub subset_ambiguous: i32,
+    pub payables_matched: i32,
+    pub payables_unmatched: i32,
     pub exceptions_total: i32,
     /// Keyed by kind name; kinds with no exceptions are left out.
     pub exceptions_by_kind: BTreeMap<String, KindTotal>,
@@ -84,6 +86,8 @@ struct RunRecord {
     bank_rows_unmatched: i32,
     subset_cap_exceeded: i32,
     subset_ambiguous: i32,
+    payables_matched: i32,
+    payables_unmatched: i32,
     exceptions_total: i32,
 }
 
@@ -102,6 +106,8 @@ pub struct StoredException {
     pub bank_transaction_id: Option<i64>,
     pub bank_ref: Option<String>,
     pub bank_date: Option<NaiveDate>,
+    /// Stage 5 kinds: the payable concerned.
+    pub payable_id: Option<i64>,
     /// Null only for runs made before the column existed.
     pub business_date: Option<NaiveDate>,
     pub detail: String,
@@ -116,7 +122,7 @@ macro_rules! exception_select {
     () => {
         "SELECT e.id, e.kind, e.severity, e.delta_paise, e.exception_key, e.order_ref,
                 e.payment_id, e.txn_id, e.settlement_id, e.bank_transaction_id, e.bank_ref,
-                e.bank_date, e.business_date, e.detail,
+                e.bank_date, e.payable_id, e.business_date, e.detail,
                 coalesce(s.status, 'open') AS status, s.assignee
          FROM exceptions e
          LEFT JOIN exception_states s ON s.exception_key = e.exception_key "
@@ -193,6 +199,7 @@ async fn compute_and_store(
     let mut tx = pool.begin().await?;
     insert_order_matches(&mut tx, run_id, &output.order_matches).await?;
     insert_batch_matches(&mut tx, run_id, &output.batch_matches).await?;
+    insert_payable_matches(&mut tx, run_id, &output.payable_matches).await?;
     insert_exceptions(&mut tx, run_id, &output.exceptions).await?;
 
     let elapsed_ms = millis(started);
@@ -204,7 +211,8 @@ async fn compute_and_store(
          SET status = 'succeeded', finished_at = clock_timestamp(), elapsed_ms = $2,
              orders_matched = $3, orders_unmatched = $4, batches_matched = $5,
              batches_unmatched = $6, bank_rows_unmatched = $7, exceptions_total = $8,
-             subset_cap_exceeded = $9, subset_ambiguous = $10
+             subset_cap_exceeded = $9, subset_ambiguous = $10, payables_matched = $11,
+             payables_unmatched = $12
          WHERE id = $1 AND status = 'running'",
     )
     .bind(run_id)
@@ -217,6 +225,8 @@ async fn compute_and_store(
     .bind(count(output.exceptions.len())?)
     .bind(count(c.subset_cap_exceeded)?)
     .bind(count(c.subset_ambiguous)?)
+    .bind(count(c.payables_matched)?)
+    .bind(count(c.payables_unmatched)?)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
@@ -292,6 +302,18 @@ struct BankRecord {
     ref_no: Option<String>,
     amount_paise: i64,
     row_fingerprint: Vec<u8>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PayableRecord {
+    id: i64,
+    supplier_gstin: String,
+    supplier_name: String,
+    invoice_no: String,
+    invoice_date: NaiveDate,
+    financial_year: String,
+    total_paise: i64,
+    taxable_paise: Option<i64>,
 }
 
 async fn load_input(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<Input, RunError> {
@@ -382,6 +404,26 @@ async fn load_input(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<Input, Ru
     })
     .collect::<Vec<_>>();
 
+    let payables = sqlx::query_as::<_, PayableRecord>(
+        "SELECT id, supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year,
+                total_paise, taxable_paise
+         FROM payables",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| PayableRow {
+        id: r.id,
+        supplier_gstin: r.supplier_gstin,
+        supplier_name: r.supplier_name,
+        invoice_no: r.invoice_no,
+        invoice_date: r.invoice_date,
+        financial_year: r.financial_year,
+        total_paise: r.total_paise,
+        taxable_paise: r.taxable_paise,
+    })
+    .collect();
+
     let as_of = match as_of {
         Some(day) => day,
         None => default_as_of(&mut tx).await?,
@@ -393,7 +435,7 @@ async fn load_input(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<Input, Ru
         orders,
         lines,
         bank_rows,
-        payables: Vec::new(), // loaded in week 5 step 4
+        payables,
     })
 }
 
@@ -488,6 +530,41 @@ async fn insert_batch_matches(
     Ok(())
 }
 
+async fn insert_payable_matches(
+    tx: &mut Tx<'_>,
+    run_id: i64,
+    matches: &[PayableMatch],
+) -> Result<(), sqlx::Error> {
+    for chunk in matches.chunks(INSERT_BATCH_ROWS) {
+        sqlx::query(
+            "INSERT INTO payable_matches (run_id, payable_id, bank_transaction_id, method,
+                 paid_paise, tds_rate_bp)
+             SELECT $1, u.*
+             FROM UNNEST($2::int8[], $3::int8[], $4::text[], $5::int8[], $6::int4[]) AS u",
+        )
+        .bind(run_id)
+        .bind(chunk.iter().map(|m| m.payable_id).collect::<Vec<_>>())
+        .bind(
+            chunk
+                .iter()
+                .map(|m| m.bank_transaction_id)
+                .collect::<Vec<_>>(),
+        )
+        .bind(chunk.iter().map(|m| m.method.as_str()).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|m| m.paid_paise).collect::<Vec<_>>())
+        .bind(
+            chunk
+                .iter()
+                // The rates are the four of `TDS_RATES_BP`, so they fit an INTEGER.
+                .map(|m| m.tds_rate_bp.map(|bp| bp as i32))
+                .collect::<Vec<_>>(),
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn insert_exceptions(
     tx: &mut Tx<'_>,
     run_id: i64,
@@ -500,11 +577,11 @@ async fn insert_exceptions(
         sqlx::query(
             "INSERT INTO exceptions (run_id, kind, severity, delta_paise, exception_key,
                  order_ref, payment_id, txn_id, settlement_id, bank_transaction_id, bank_ref,
-                 bank_date, detail, business_date)
+                 bank_date, detail, business_date, payable_id)
              SELECT $1, u.*
              FROM UNNEST($2::text[], $3::text[], $4::int8[], $5::text[], $6::text[],
                          $7::text[], $8::text[], $9::text[], $10::int8[], $11::text[],
-                         $12::date[], $13::text[], $14::date[]) AS u",
+                         $12::date[], $13::text[], $14::date[], $15::int8[]) AS u",
         )
         .bind(run_id)
         .bind(chunk.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>())
@@ -530,6 +607,7 @@ async fn insert_exceptions(
         .bind(chunk.iter().map(|e| e.bank_date).collect::<Vec<_>>())
         .bind(chunk.iter().map(|e| e.detail.as_str()).collect::<Vec<_>>())
         .bind(chunk.iter().map(|e| e.business_date).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|e| e.payable_id).collect::<Vec<_>>())
         .execute(&mut **tx)
         .await?;
     }
@@ -568,7 +646,8 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
     let record: Option<RunRecord> = sqlx::query_as(
         "SELECT id, job_id, status, as_of, started_at, finished_at, elapsed_ms, error, orders_matched,
                 orders_unmatched, batches_matched, batches_unmatched, bank_rows_unmatched,
-                subset_cap_exceeded, subset_ambiguous, exceptions_total
+                subset_cap_exceeded, subset_ambiguous, payables_matched, payables_unmatched,
+                exceptions_total
          FROM recon_runs WHERE id = $1",
     )
     .bind(id)
@@ -602,6 +681,8 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
         bank_rows_unmatched: r.bank_rows_unmatched,
         subset_cap_exceeded: r.subset_cap_exceeded,
         subset_ambiguous: r.subset_ambiguous,
+        payables_matched: r.payables_matched,
+        payables_unmatched: r.payables_unmatched,
         exceptions_total: r.exceptions_total,
         exceptions_by_kind: by_kind
             .into_iter()
