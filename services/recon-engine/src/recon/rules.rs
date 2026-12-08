@@ -45,6 +45,36 @@ pub fn fee_for(gross_paise: i64, mdr_bps: i64) -> (i64, i64) {
 /// with 3 payout cycles a day and a 3-day window a row normally has under 10 candidates.
 pub const MAX_SUBSET_CANDIDATES: usize = 30;
 
+// Stage 5, payables (DOCUMENTATION §7.10). Mirrored in tools/datagen/.../payments/generate.py.
+
+/// A debit can pay an invoice from its date up to this many days later.
+pub const PAYABLE_WINDOW_DAYS: i64 = 120;
+
+/// Credit terms: a payable still unpaid this many days after the invoice date is overdue.
+/// 45 days is the MSMED Act's ceiling for payments to micro and small suppliers.
+pub const PAYABLE_DUE_DAYS: i64 = 45;
+
+/// TDS rates a payment may be net of, in basis points: 194Q 0.1%, 194C 1% and 2%, 194J 10%.
+pub const TDS_RATES_BP: [i64; 4] = [10, 100, 200, 1_000];
+
+/// A debit within this much of `total − taxable × rate` counts as paid net of TDS. Covers
+/// TDS rounded to the paisa or to the rupee.
+pub const TDS_TOLERANCE_PAISE: i64 = 100;
+
+/// The supplier key: the first this-many letters and digits of the name (after "M/S").
+pub const NAME_KEY_LEN: usize = 12;
+
+/// Shorter keys are too likely to occur by chance in a narration, so they are not used.
+pub const MIN_KEY_LEN: usize = 4;
+
+/// An invoice number is a reference only if it has at least this many letters and digits.
+pub const MIN_REFERENCE_LEN: usize = 6;
+
+/// The exact TDS on a taxable value at a rate, in paise (half up).
+pub fn tds_exact(taxable_paise: i64, rate_bp: i64) -> i64 {
+    div_round_half_up(taxable_paise * rate_bp, 10_000)
+}
+
 /// How strict the matcher is. Defaults are documented in DOCUMENTATION §7.2 / §7.4.
 #[derive(Debug, Clone)]
 pub struct Tolerances {

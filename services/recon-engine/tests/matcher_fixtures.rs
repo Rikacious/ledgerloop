@@ -93,6 +93,7 @@ fn fixture_input(set: &str) -> Input {
         orders,
         lines,
         bank_rows,
+        payables: Vec::new(),
     }
 }
 

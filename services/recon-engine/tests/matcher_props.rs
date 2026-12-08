@@ -97,6 +97,7 @@ fn consistent(specs: &[OrderSpec], no_utr: &HashSet<u64>) -> Input {
         orders,
         lines,
         bank_rows,
+        payables: Vec::new(),
     }
 }
 

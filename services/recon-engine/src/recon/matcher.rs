@@ -10,7 +10,9 @@
 //! 2. settlement batches ↔ bank rows: by UTR, then exact amount in a date window, then a
 //!    tolerance pass that only accepts a mutually unique candidate;
 //! 4. many-to-one: a leftover no-UTR bank row that pays several leftover batches, found by
-//!    day totals, then by an exact subset-sum that must have exactly one solution.
+//!    day totals, then by an exact subset-sum that must have exactly one solution;
+//! 5. payables ↔ bank debits (`payable_match`): reference, exact amount, net of TDS, then
+//!    combined payments.
 //!
 //! (Stage numbers follow BUILD_PLAN.md; the fee check runs before batch matching here
 //! because it only needs the lines.)
@@ -38,6 +40,7 @@ pub fn reconcile(input: &Input, tol: &Tolerances) -> Output {
     check_refunds(input, &mut exceptions);
     check_fees(input, tol, &mut exceptions);
     match_batches(input, tol, &mut out, &mut exceptions);
+    super::payable_match::match_payables(input, &mut out, &mut exceptions);
 
     exceptions.sort_by(|a, b| a.key.cmp(&b.key));
     out.exceptions = exceptions;
@@ -754,6 +757,7 @@ mod tests {
                     orders: self.orders.clone(),
                     lines: self.lines.clone(),
                     bank_rows: self.bank.clone(),
+                    payables: Vec::new(),
                 },
                 &Tolerances::default(),
             )

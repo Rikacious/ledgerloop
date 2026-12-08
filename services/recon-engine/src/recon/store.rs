@@ -393,6 +393,7 @@ async fn load_input(pool: &PgPool, as_of: Option<NaiveDate>) -> Result<Input, Ru
         orders,
         lines,
         bank_rows,
+        payables: Vec::new(), // loaded in week 5 step 4
     })
 }
 

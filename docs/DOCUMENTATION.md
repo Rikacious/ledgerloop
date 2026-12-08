@@ -819,6 +819,59 @@ A `404` is retried because the compose check found it: before recon-engine had `
 
 **`GET /payables`** pages in id order with a keyset cursor (`after_id` → `next_after_id`, `limit` default 100, max 1,000), optionally for one `supplier_gstin`. Week 5's matcher and the eval read payables through it.
 
+### 7.10 Payable matching
+
+<!-- TODO (week 5 step 4/5): storage and API of payable matches; measured results. -->
+
+Stage 5 of the matcher (`services/recon-engine/src/recon/payable_match.rs`, decisions 32–34). It pairs approved payables (§7.9) with the bank debits that pay them, inside the same reconciliation run and snapshot as stages 1–4. Like the rest of the matcher, it is a pure function: rows in, matches and exceptions out.
+
+**What it looks at:**
+- **Debits:** every bank row with a negative amount whose narration lacks the gateway marker (`DEMOPG`). Gateway debits are refund recoveries and belong to stage 2.
+- **Supplier key:** the first 12 letters and digits of the supplier name, uppercased, after a leading "M/S" (`Konkan Cartons` → `KONKANCARTON`). A debit *names* a supplier when its narration, squashed the same way, contains the key. Narrations are truncated by the bank, and 12 characters survive a 20-character payee field. A key shorter than 4 characters is not used: it would occur in narrations by chance.
+- **Reference:** the invoice number squashed the same way (`INV/26-27/0042` → `INV26270042`). It is used only if it has at least 6 characters, because a short number like `0042` would match unrelated digits.
+- **Window:** a debit is a candidate for a payable only from the invoice date to 120 days after it. Advance payments, made before the invoice, are not matched (§16).
+
+**The cascade.** Strongest evidence first. Each rule runs over every payable, oldest invoice first, before the next rule starts. A weaker rule therefore can't take a debit that a stronger rule would have given to another payable: a debit naming invoice 0002 goes to 0002 even if an older invoice 0001 has the same total (tested).
+
+| # | Method | Rule | Uniqueness |
+|---|---|---|---|
+| 1 | `reference` | The narration names the supplier **and** the invoice number. The payable takes that debit whatever the amount. If neither the total nor TDS explains the amount, it also raises `payment_mismatch` with the difference (short or over). | The earliest free debit naming the invoice. A later one is a duplicate (below). |
+| 2 | `amount` | The narration names the supplier; the debit is exactly the total. | The earliest free candidate. Two invoices of one supplier with the same total pair with its debits in date order; either way both are paid. |
+| 3 | `tds` | The narration names the supplier, and the debit is within ₹1 of `total − round_half_up(taxable × rate / 10,000)` for exactly one rate: 0.1% (194Q), 1% or 2% (194C), or 10% (194J). The ₹1 covers TDS rounded to the paisa or to the rupee. Needs `taxable_paise`. | **Mutually unique**: the payable has exactly one such debit, and the debit exactly one such payable. Otherwise nothing is matched. This is the same rule as the batch tolerance pass (§7.2), because a tolerance can fit more than one pair. |
+| 4 | `combined` | A leftover debit naming a supplier pays the only subset (at least two) of that supplier's open payables, in their windows, that adds up to it exactly. Uses the meet-in-the-middle subset-sum of §7.3, capped at 30 candidates. | Exactly one subset. Two subsets that fit leave the debit unexplained, with a note saying so. |
+
+**After matching:**
+- An **unmatched payable** whose due date (invoice date + 45 days) is on or before the run's `as_of` raises `overdue_payable` for the total. Its `business_date` is the due date. A payable not yet due raises nothing.
+- A **leftover debit that names a known supplier** raises `duplicate_payment` if it repeats a payment already matched to one of the supplier's payables in its window: it names that invoice, or its amount is that invoice's total or total net of TDS. Otherwise it raises `unexplained_debit`. Both carry the debit's full amount.
+- **A debit that names no supplier** (rent, salary, GST challans, bank charges) is outside this stage's scope and raises nothing.
+
+| Kind | Exception key (stable across runs) | ₹ at stake | References |
+|---|---|---|---|
+| `overdue_payable` | `overdue_payable:<GSTIN>/<FY>/<invoice no>` | the total | `payable_id` |
+| `payment_mismatch` | `payment_mismatch:<GSTIN>/<FY>/<invoice no>` | the difference | `payable_id`, bank row |
+| `duplicate_payment` | `duplicate_payment:<debit fingerprint>` | the debit | `payable_id` (the invoice paid twice), bank row |
+| `unexplained_debit` | `unexplained_debit:<debit fingerprint>` | the debit | bank row |
+
+The severity follows §7.5's thresholds. `unexplained_debit` is at least medium, like an orphan credit, because money has left the account with no explanation.
+
+**Determinism:** payables are sorted by (invoice date, id) and debits by (value date, id) before any rule runs. Every "earliest" choice follows that order, and tie counts come from complete passes, never from HashMap iteration order. A test reverses both inputs and gets the same matches and exceptions.
+
+**Cost:** the candidate lists are built with one scan of the debits per distinct supplier key, then filtered by window. A reverse index (debit → payables) serves the combined rule and the duplicate check, so no rule rescans every payable for every debit.
+
+**Tests** (`payable_match.rs`, 13):
+- one case per rule;
+- a mismatch that is short;
+- a reference payment net of TDS, which is not a mismatch;
+- a reference beating an earlier payable's equal total;
+- equal totals paired in date order;
+- an ambiguous TDS pair, and TDS without a taxable value;
+- three of four invoices paid by one debit;
+- ambiguous and unambiguous combinations;
+- duplicates by reference and by amount;
+- the overdue boundary day;
+- debits before the invoice date, and gateway debits;
+- independence from input order.
+
 ## 8. API reference
 
 <!-- TODO: Add a row per endpoint as it is implemented. -->
@@ -1511,6 +1564,10 @@ Default run (seed 7, 1,000 payables, 2026-10-01 to 2026-12-29): reference 282, a
 | 29 | Per-field confidence rated by the model (high / medium / low) plus the printed evidence text; anything not `high`, or with evidence missing from the PDF's text layer, goes to review. The eval measures calibration (accuracy per confidence level) | Token log-probabilities (not exposed for Claude); always review everything; a second model as checker (twice the cost) | Self-rated confidence is cheap but can be miscalibrated, so two checks don't trust it: the evidence check verifies values against the PDF text where there is one, and the eval measures whether `high` really is more accurate. Hand-written GST rules catch arithmetic errors regardless | 2026-12-08 |
 | 30 | The extractor stores its data in its own schema `extractor` of the same Postgres 16, with plain-SQL migrations applied at startup by a ~60-line runner on psycopg 3 (advisory lock, one transaction per file, checksums). No ORM | A separate database (or Postgres instance) per service; SQLAlchemy + Alembic; SQLite | One Postgres to run and back up, while the schema boundary keeps ownership clear (recon-engine never reads it). Hand-written SQL keeps the partial unique index, `FOR UPDATE SKIP LOCKED` and jsonb visible and explainable; the runner is small enough to read in an interview. Cost: no autogenerated migrations, and a shared server means a noisy neighbour can affect both services | 2026-12-08 |
 | 31 | Approved invoices reach recon-engine through a transactional outbox: approval and outbox row in one transaction; an async sender claims rows with `FOR UPDATE SKIP LOCKED`, POSTs, retries 5xx with jittered backoff; recon-engine's `POST /payables` is idempotent on (supplier GSTIN, FY, invoice number) | Call recon-engine synchronously inside approve; recon-engine reads the `extractor` schema directly; a message broker | A synchronous call either blocks approval when recon-engine is down or loses the payable if it fails after commit. Reading another service's tables couples their schemas. A broker is one more system to run for a few messages a day. The outbox gives at-least-once delivery with no new infrastructure, and the idempotent receiver turns it into exactly one payable (tested) | 2026-12-08 |
+| 32 | Payable matching is a rule cascade: reference, then exact amount, then net of TDS (mutually unique), then combined (unique subset-sum). Each rule runs over every payable before the next one starts | Exact amount and a date window only; a global min-cost assignment (Hungarian) scoring amount, date and name similarity | Amount-only misses TDS-deducted and combined payments, and goes wrong when one supplier has similar invoices. A global assignment needs hand-tuned weights, can't say *why* a pair was chosen, and is O(n³). The cascade is deterministic, records the rule that made each match, reuses the stage 4 subset search, and leaves ambiguity unmatched instead of guessing, the same principle as §7.2/§7.3 | 2026-12-09 |
+| 33 | Payable matching runs inside the reconciliation run (stage 5), on the same snapshot, with results under the same `run_id` | A separate payables run with its own job kind and run table | One run explains the whole bank statement, and a debit can't be claimed by two independent processes that disagree. A separate run would duplicate the snapshot, job and run plumbing for no gain | 2026-12-09 |
+| 34 | TDS is recognised on the taxable value at 0.1 / 1 / 2 / 10%, within ₹1, so payables carry `taxable_paise` (optional in the API) | Exact totals only, with TDS-deducted payments reported as mismatches | Indian B2B payments are routinely made net of TDS, so exact-only matching would flood the queue with false mismatches. The ₹1 tolerance accepts TDS rounded to the paisa or the rupee without knowing the payer's rule. The field is optional so an older extractor's outbox rows still deliver | 2026-12-09 |
+| 35 | Payable-matching parameters: a 0–120-day window after the invoice date; due after 45 days (the MSMED Act ceiling for micro and small suppliers); a supplier key of 12 letters and digits, at least 4; a reference of at least 6. The test data is a second bank account (`ACC-PAY-01`) generated by `datagen-payments` | Per-supplier credit terms; fuzzy name matching (edit distance); adding supplier payments to the existing bank file | Per-supplier terms need a supplier master the project doesn't have yet (§16). Fuzzy matching would add a threshold to tune, and false positives. A substring of a squashed name is explainable and covers bank truncation. A separate account keeps every existing dataset and result byte-identical | 2026-12-09 |
 
 ## 15. Security and privacy
 

@@ -53,6 +53,20 @@ pub struct BankRow {
     pub fingerprint: [u8; 32],
 }
 
+/// An approved payable (`payables.id`), received from invoice-extractor.
+#[derive(Debug, Clone)]
+pub struct PayableRow {
+    pub id: i64,
+    pub supplier_gstin: String,
+    pub supplier_name: String,
+    pub invoice_no: String,
+    pub invoice_date: NaiveDate,
+    pub financial_year: String,
+    pub total_paise: i64,
+    /// Needed only by the TDS rule; `None` for payables sent before it was added.
+    pub taxable_paise: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Input {
     /// The IST business day the run judges "overdue" against (see DOCUMENTATION §7.2).
@@ -60,6 +74,7 @@ pub struct Input {
     pub orders: Vec<Order>,
     pub lines: Vec<SettlementLine>,
     pub bank_rows: Vec<BankRow>,
+    pub payables: Vec<PayableRow>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -99,6 +114,42 @@ impl BatchMatchMethod {
     }
 }
 
+/// Stage 5 (DOCUMENTATION §7.10): how a payable was paired with a bank debit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayableMatchMethod {
+    /// The narration names the supplier and the invoice number.
+    Reference,
+    /// The narration names the supplier; the debit is the exact total.
+    Amount,
+    /// The narration names the supplier; the debit is the total net of TDS at one rate.
+    Tds,
+    /// One debit pays the only subset of the supplier's open payables that adds up to it.
+    Combined,
+}
+
+impl PayableMatchMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Amount => "amount",
+            Self::Tds => "tds",
+            Self::Combined => "combined",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayableMatch {
+    pub payable_id: i64,
+    pub bank_transaction_id: i64,
+    pub method: PayableMatchMethod,
+    /// The whole debit, positive. For a combined payment, the sum of all its payables.
+    pub paid_paise: i64,
+    /// The TDS rate the payment is net of, in basis points, if any.
+    pub tds_rate_bp: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderMatch {
     pub order_id: i64,
@@ -130,10 +181,19 @@ pub enum ExceptionKind {
     UnknownSettlementLine,
     /// A settlement batch with no bank movement. Not injected by the generator.
     MissingPayout,
+    /// Stage 5: a payable unpaid past its due date (`PAYABLE_DUE_DAYS`).
+    OverduePayable,
+    /// Stage 5: a debit that names the invoice but pays a different amount, not explained by
+    /// TDS. The direction (short or over) is in `detail`.
+    PaymentMismatch,
+    /// Stage 5: a second debit for a payable that is already paid.
+    DuplicatePayment,
+    /// Stage 5: a debit to a known supplier that pays none of its payables.
+    UnexplainedDebit,
 }
 
 impl ExceptionKind {
-    pub const ALL: [ExceptionKind; 9] = [
+    pub const ALL: [ExceptionKind; 13] = [
         Self::MissingSettlement,
         Self::PartialPayment,
         Self::ExcessFee,
@@ -143,6 +203,10 @@ impl ExceptionKind {
         Self::OrphanBankCredit,
         Self::UnknownSettlementLine,
         Self::MissingPayout,
+        Self::OverduePayable,
+        Self::PaymentMismatch,
+        Self::DuplicatePayment,
+        Self::UnexplainedDebit,
     ];
 
     /// The name used in the database, the API and `ground_truth.csv`.
@@ -157,6 +221,10 @@ impl ExceptionKind {
             Self::OrphanBankCredit => "orphan_bank_credit",
             Self::UnknownSettlementLine => "unknown_settlement_line",
             Self::MissingPayout => "missing_payout",
+            Self::OverduePayable => "overdue_payable",
+            Self::PaymentMismatch => "payment_mismatch",
+            Self::DuplicatePayment => "duplicate_payment",
+            Self::UnexplainedDebit => "unexplained_debit",
         }
     }
 }
@@ -190,7 +258,8 @@ impl Severity {
     }
 
     /// DOCUMENTATION §7.5: high from ₹10,000 at stake; medium from ₹500, and always for
-    /// money with no explanation (orphan credits, missing payouts); low otherwise.
+    /// money with no explanation (orphan credits, missing payouts, unexplained debits); low
+    /// otherwise.
     pub fn for_exception(kind: ExceptionKind, delta_paise: i64) -> Self {
         const HIGH_FROM_PAISE: i64 = 10_000 * 100;
         const MEDIUM_FROM_PAISE: i64 = 500 * 100;
@@ -199,7 +268,9 @@ impl Severity {
         } else if delta_paise >= MEDIUM_FROM_PAISE
             || matches!(
                 kind,
-                ExceptionKind::OrphanBankCredit | ExceptionKind::MissingPayout
+                ExceptionKind::OrphanBankCredit
+                    | ExceptionKind::MissingPayout
+                    | ExceptionKind::UnexplainedDebit
             )
         {
             Self::Medium
@@ -226,9 +297,12 @@ pub struct Exception {
     pub bank_transaction_id: Option<i64>,
     pub bank_ref: Option<String>,
     pub bank_date: Option<NaiveDate>,
+    /// Stage 5 kinds: the payable concerned (`payables.id`).
+    pub payable_id: Option<i64>,
     /// The IST day the problem belongs to, for daily reporting (DOCUMENTATION §7.5): the
     /// order's business day for order-level kinds, the line's or batch's `settled_on` for
-    /// settlement-side kinds, the bank value date for orphan credits.
+    /// settlement-side kinds, the bank value date for orphan credits and debits, the due
+    /// date for overdue payables.
     pub business_date: NaiveDate,
     pub detail: String,
 }
@@ -256,6 +330,7 @@ impl Exception {
             bank_transaction_id: None,
             bank_ref: None,
             bank_date: None,
+            payable_id: None,
             detail,
         }
     }
@@ -273,12 +348,16 @@ pub struct Counts {
     pub subset_cap_exceeded: usize,
     /// Stage 4: rows left unmatched because two or more subsets added up to them.
     pub subset_ambiguous: usize,
+    /// Stage 5: payables paired with a debit (one combined debit counts each payable).
+    pub payables_matched: usize,
+    pub payables_unmatched: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Output {
     pub order_matches: Vec<OrderMatch>,
     pub batch_matches: Vec<BatchMatch>,
+    pub payable_matches: Vec<PayableMatch>,
     /// Sorted by key, so the same input always gives the same output.
     pub exceptions: Vec<Exception>,
     pub counts: Counts,
