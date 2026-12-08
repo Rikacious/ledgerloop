@@ -6,8 +6,10 @@ be lost between the two databases' worth of state. This task then delivers each 
 1. claim one due row with `FOR UPDATE SKIP LOCKED` (two senders never take the same row),
    push its `next_attempt_at` forward by a lease and count the attempt, then commit;
 2. POST outside any transaction;
-3. 200/201: mark it sent. 4xx: mark it failed (a person must look: a 409 means recon-engine
-   already has this bill with different amounts). 5xx or no answer: retry after a backoff.
+3. 200/201: mark it sent. 400/409/422: mark it failed, because resending the same payload can
+   never succeed and a person must look (a 409 means recon-engine already has this bill with
+   different amounts). Anything else (5xx, 404 from a recon-engine without the endpoint yet,
+   401, 429, no answer): retry after a backoff.
 
 A sender that crashes after recon-engine accepted the payable but before marking the row
 sent retries after the lease; recon-engine answers 200 for the same payload, so the payable
@@ -25,6 +27,9 @@ from psycopg_pool import AsyncConnectionPool
 from invoice_extractor.db.store import add_event
 
 log = logging.getLogger(__name__)
+
+# Answers that mean this payload will never be accepted as it is.
+PERMANENT = frozenset({400, 409, 422})
 
 
 @dataclass
@@ -106,7 +111,7 @@ class OutboxSender:
                 if cur.rowcount:
                     await add_event(conn, job.invoice_id, "sent", "outbox", {"http": status})
                 log.info("outbox %s sent (HTTP %s, attempt %s)", job.id, status, job.attempts)
-            elif status is not None and 400 <= status < 500:
+            elif status in PERMANENT:
                 cur = await conn.execute(
                     """UPDATE extractor.outbox
                        SET status = 'failed', response_status = %s, last_error = %s

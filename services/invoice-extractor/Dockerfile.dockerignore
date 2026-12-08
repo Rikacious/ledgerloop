@@ -1,0 +1,10 @@
+# Whitelist: the build context is the whole repo (Rust target/, data/, .venv) otherwise.
+*
+!pyproject.toml
+!uv.lock
+!tools/datagen/pyproject.toml
+!tools/eval/pyproject.toml
+!services/invoice-extractor/pyproject.toml
+!services/invoice-extractor/src
+!services/invoice-extractor/migrations
+**/__pycache__

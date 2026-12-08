@@ -394,3 +394,25 @@ def test_refusal_goes_to_review_and_outages_propagate(invoice_dir, truth) -> Non
     down = ProviderError("unavailable", "HTTP 529")
     with pytest.raises(ProviderError):
         run(extractor(FakeProvider(lambda d, m: down)).run(data, r["media_type"]))
+
+
+def test_missing_credentials_is_a_config_error(monkeypatch) -> None:
+    """A real client with no key: the SDK raises TypeError before sending anything. The mock
+    transport guarantees no request leaves the test even on a machine with credentials."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx2.Response(500, request=request)
+
+    client = anthropic.AsyncAnthropic(
+        max_retries=0, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    )
+    provider = AnthropicProvider("claude-opus-5-5", client=client)
+    with pytest.raises(ProviderError) as e:
+        run(provider.extract(b"%PDF-1.4", "application/pdf"))
+    if sent:
+        pytest.skip("this machine has an `ant auth login` profile; can't test the no-key path")
+    assert e.value.kind == "config" and "ANTHROPIC_API_KEY" in e.value.detail

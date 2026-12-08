@@ -38,6 +38,8 @@ class Settings:
     outbox_backoff_base_secs: int = 2
     outbox_backoff_cap_secs: int = 300
     migrations_dir: Path = MIGRATIONS_DIR
+    # Development only: answer from a datagen-invoices answer key instead of calling the LLM.
+    fake_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -67,4 +69,5 @@ class Settings:
             outbox_backoff_base_secs=_int("OUTBOX_BACKOFF_BASE_SECS", 2),
             outbox_backoff_cap_secs=_int("OUTBOX_BACKOFF_CAP_SECS", 300),
             migrations_dir=Path(os.environ.get("MIGRATIONS_DIR", MIGRATIONS_DIR)),
+            fake_dir=Path(d) if (d := os.environ.get("EXTRACTOR_FAKE_DIR")) else None,
         )

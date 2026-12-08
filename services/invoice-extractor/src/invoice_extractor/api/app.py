@@ -29,6 +29,7 @@ from invoice_extractor.db.migrate import migrate
 from invoice_extractor.extract.anthropic_provider import AnthropicProvider
 from invoice_extractor.extract.convert import to_gst_invoice
 from invoice_extractor.extract.cost import micro_usd_to_paise
+from invoice_extractor.extract.fake import provider_from_dir
 from invoice_extractor.extract.pipeline import Extractor, assess, sha256_hex
 from invoice_extractor.extract.provider import Provider, ProviderError
 from invoice_extractor.extract.ratelimit import RateLimiter
@@ -129,12 +130,20 @@ def create_app(
             await migrate(conn, settings.migrations_dir)
         pool = AsyncConnectionPool(settings.database_url, min_size=1, max_size=10, open=False)
         await pool.open(wait=True)
-        prov = provider or AnthropicProvider(
-            settings.llm_model,
-            effort=settings.llm_effort,
-            max_tokens=settings.llm_max_tokens,
-            fallbacks=settings.llm_fallbacks,
-            max_retries=settings.llm_max_retries,
+        if provider is None and settings.fake_dir is not None:
+            log.warning(
+                "EXTRACTOR_FAKE_DIR set: answering from %s, no LLM calls", settings.fake_dir
+            )
+        prov = (
+            provider
+            or (provider_from_dir(settings.fake_dir) if settings.fake_dir else None)
+            or AnthropicProvider(
+                settings.llm_model,
+                effort=settings.llm_effort,
+                max_tokens=settings.llm_max_tokens,
+                fallbacks=settings.llm_fallbacks,
+                max_retries=settings.llm_max_retries,
+            )
         )
         limiter = RateLimiter(settings.llm_max_concurrency, settings.llm_requests_per_min)
         client = http or httpx.AsyncClient()

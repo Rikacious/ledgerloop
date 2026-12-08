@@ -58,6 +58,7 @@ class Recon:
 
     def __init__(self) -> None:
         self.up = True
+        self.force: int | None = None  # answer every POST with this status
         self.posts: list[dict] = []
         self.payables: dict[tuple, dict] = {}
 
@@ -68,6 +69,8 @@ class Recon:
         self.posts.append(body)
         if not self.up:
             return httpx.Response(503, text="down")
+        if self.force is not None:
+            return httpx.Response(self.force, text=f"forced {self.force}")
         key = (body["supplier_gstin"], body["financial_year"], body["invoice_no"])
         if key in self.payables:
             if self.payables[key] == body:
@@ -420,3 +423,35 @@ def test_migrations_apply_once_under_concurrency_and_refuse_edits(h, tmp_path) -
     finally:
         admin.execute(f'DROP DATABASE "{fresh}" WITH (FORCE)')
         admin.close()
+
+
+def test_outbox_retries_404_but_gives_up_on_409(h) -> None:
+    """404 (a recon-engine without the endpoint yet) is worth retrying; 409 (recon-engine holds
+    this bill with different amounts) never will be, so a person must look."""
+    [(invoice_id,)] = h.sql("SELECT invoice_id FROM extractor.outbox WHERE status = 'sent' LIMIT 1")
+    sender = h.app.state.sender
+
+    def resend(status: int) -> tuple:
+        h.recon.force = status
+        h.sql(
+            "UPDATE extractor.outbox SET status = 'pending', next_attempt_at = now()"
+            " WHERE invoice_id = %s",
+            (invoice_id,),
+        )
+        assert h.run(sender.send_one()) is True
+        [row] = h.sql(
+            "SELECT status, response_status FROM extractor.outbox WHERE invoice_id = %s",
+            (invoice_id,),
+        )
+        return row
+
+    try:
+        assert resend(404) == ("pending", 404)
+        assert resend(409) == ("failed", 409)
+        events = h.sql(
+            "SELECT event FROM extractor.invoice_events WHERE invoice_id = %s ORDER BY id",
+            (invoice_id,),
+        )
+        assert events[-1] == ("send_failed",)
+    finally:
+        h.recon.force = None

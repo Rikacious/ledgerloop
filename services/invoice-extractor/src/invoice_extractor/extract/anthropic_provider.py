@@ -134,8 +134,19 @@ class AnthropicProvider:
             raise ProviderError("unavailable", f"HTTP {e.status_code}", self.model) from e
         except anthropic.APIConnectionError as e:
             raise ProviderError("unavailable", "could not reach the API", self.model) from e
-        except anthropic.AnthropicError as e:  # e.g. no credentials configured at all
+        except anthropic.AnthropicError as e:
             raise ProviderError("config", f"{type(e).__name__}: {e}", self.model) from e
+        except TypeError as e:
+            # anthropic 2.18 resolves credentials lazily and raises a plain TypeError when
+            # there are none (no ANTHROPIC_API_KEY, no `ant auth login` profile). Found in the
+            # compose end-to-end check; any other TypeError is a bug and propagates.
+            if "authentication method" not in str(e):
+                raise
+            raise ProviderError(
+                "config",
+                "no API credentials: set ANTHROPIC_API_KEY or run `ant auth login`",
+                self.model,
+            ) from e
         latency_ms = round((time.perf_counter() - started) * 1000)
         hops = hops_of(message)
 

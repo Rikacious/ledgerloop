@@ -782,9 +782,11 @@ The LLM only *reads* the invoice. Whether the invoice is a valid GST invoice is 
    - the claim pushes `next_attempt_at` forward by a lease (`OUTBOX_LEASE_SECS`) and counts the attempt, then commits.
 3. It POSTs the payload to `RECON_URL/payables` **outside** any transaction:
    - `200` / `201`: the row is marked `sent`, and an event is recorded;
-   - `4xx`: the row is marked `failed`, for a person to look at. A `409` means recon-engine already holds this bill with different amounts;
-   - `5xx` or no answer: the row is retried after `min(cap, base × 2^(attempt−1))` with equal jitter (half fixed, half random).
+   - `400`, `409` or `422`: the row is marked `failed`, for a person to look at, because resending the same payload can never succeed. A `409` means recon-engine already holds this bill with different amounts;
+   - anything else (`5xx`, no answer, and also `404`, `401` or `429`): the row is retried after `min(cap, base × 2^(attempt−1))` with equal jitter (half fixed, half random).
 4. Each outcome is written only if `attempts` still equals the claimed value. A slow send whose lease ran out can't overwrite a newer claim's result.
+
+A `404` is retried because the compose check found it: until recon-engine has `POST /payables` (week 4 step 5), every send gets a 404. Treating that as final would have dropped every approved payable; instead they wait in the outbox and go through once the endpoint exists. A row stays `pending` across an extractor restart (checked in compose: attempt 4 before the restart, attempt 5 after).
 
 **Delivery guarantee:** at least once, plus an idempotent receiver. A crash after recon-engine accepted but before the row was marked `sent` means a re-send after the lease. recon-engine answers `200` for an identical payload on the same bill key, so the payable is recorded once (tested with a mock recon-engine).
 
@@ -968,7 +970,8 @@ Orders and settlement lines are read from the current tables, so rows imported a
 | `OUTBOX_POLL_MS`, `OUTBOX_LEASE_SECS` | extractor | `1000`, `30` | Idle poll interval; how long a claimed row is held. |
 | `OUTBOX_BACKOFF_BASE_SECS`, `OUTBOX_BACKOFF_CAP_SECS` | extractor | `2`, `300` | Retry delay `base × 2^(attempt−1)`, capped, equal jitter. |
 | `PORT`, `HOST`, `LOG_LEVEL` | extractor | `8090`, `0.0.0.0`, `INFO` | |
-| `MIGRATIONS_DIR` | extractor | the package's `migrations/` | Override for non-editable installs. |
+| `MIGRATIONS_DIR` | extractor | the package's `migrations/` | Override for non-editable installs; the image sets `/app/migrations`. |
+| `EXTRACTOR_FAKE_DIR` | extractor | unset | **Development only.** Answer from a `datagen-invoices` answer key in this directory instead of calling the LLM: a perfect read for every listed file; any other file is treated as a refusal. No key, no cost; logged as a warning at startup. In compose the repo's `data/` is mounted at `/data`. |
 
 recon-engine loads a `.env` file if present (via `dotenvy`); variables already set in the environment take priority. The extractor doesn't load `.env` itself: compose passes the variables, or export them in the shell.
 
@@ -996,6 +999,31 @@ docker compose logs -f worker     # see jobs being claimed
 ```
 
 Outside Docker, `cargo run` starts one process with `ROLE=all` (API and a worker).
+
+**Invoice extractor** (compose service `extractor`, port 8090; image built from `services/invoice-extractor/Dockerfile` with the repo root as context):
+
+```sh
+uv run datagen-invoices --out data/invoices          # synthetic invoices + answer key
+docker compose up -d --build extractor                # real LLM: needs ANTHROPIC_API_KEY in .env
+# or, with no key and no cost (Git Bash on Windows needs MSYS_NO_PATHCONV=1 for the path):
+EXTRACTOR_FAKE_DIR=/data/invoices docker compose up -d extractor
+curl -F file=@data/invoices/invoice_001.pdf http://localhost:8090/invoices
+curl "http://localhost:8090/invoices?status=needs_review"
+curl -X PATCH -H "Content-Type: application/json" \
+     -d '{"reviewer":"asha","fields":{"grand_total":"1,23,721.00"}}' http://localhost:8090/invoices/3
+curl -X POST -H "Content-Type: application/json" -d '{"reviewer":"asha"}' \
+     http://localhost:8090/invoices/4/approve
+```
+
+Outside Docker: `uv run invoice-extractor`, with `EXTRACTOR_DATABASE_URL` and the other §9 variables exported. It applies its migrations at startup. The image is 318 MB: Python 3.11 slim plus the dependencies, running as uid 10001.
+
+**Compose end-to-end check (2026-12-08, fake mode, no key):**
+- `/health` returned 200;
+- upload → `extracted`; the same file again → 200 with the same id and no new extraction;
+- a JPEG scan → `extracted`;
+- the injected `tax_rate_mismatch` → `needs_review` with exactly `rule_failed: line_tax`, and approving it → 409;
+- approving a clean invoice → 200, then the outbox retried recon-engine's 404 with backoff and kept the row across an extractor restart.
+- Without a key and without fake mode, an upload → 502 *"no API credentials: set ANTHROPIC_API_KEY or run `ant auth login`"*, and nothing is stored. Before the fix this was a bare 500, because anthropic 2.18 raises a plain `TypeError` when it finds no credentials; the provider now maps exactly that error to `config`.
 
 **Run the checks** (these are the same ones CI runs)
 
@@ -1410,7 +1438,7 @@ Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed 
 
 - **Secrets** come only from environment variables. `.env` is git-ignored; `.env.example` holds placeholders. The credentials in `docker-compose.yml` are for local development only.
 - **`Config` doesn't implement `Debug`**, so `DATABASE_URL` (which contains the password) can't end up in logs through `{:?}`.
-- **The API container runs as a non-root user** (uid 10001) on a slim runtime image containing only the binary and CA certificates.
+- **The API container runs as a non-root user** (uid 10001) on a slim runtime image containing only the binary and CA certificates. So does the extractor image (uid 10001, Python slim, built with a whitelist `.dockerignore`, so the build context never includes `.env`, `data/` or `target/`).
 - **CI** runs with a read-only `GITHUB_TOKEN` (`permissions: contents: read`).
 - **LLM key:**
   - `ANTHROPIC_API_KEY` is read only by the Anthropic SDK, never by our code, so it can't appear in our objects, logs or error messages;

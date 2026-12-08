@@ -5,7 +5,9 @@ generator's `invoices_truth.jsonl` into the extraction a perfect reader would re
 printed text as evidence; `with_read` then plants a specific misreading in it.
 """
 
+import json
 from collections.abc import Callable
+from pathlib import Path
 
 from invoice_extractor.extract.pipeline import sha256_hex
 from invoice_extractor.extract.provider import Hop, ProviderError, ProviderResult
@@ -107,3 +109,19 @@ def with_read(
 ) -> InvoiceExtraction:
     """A copy with one header field replaced: a planted misreading."""
     return x.model_copy(update={field: _read(value, evidence, confidence)})
+
+
+def provider_from_dir(directory: Path) -> FakeProvider:
+    """Development mode (EXTRACTOR_FAKE_DIR): a perfect reader for every file listed in a
+    `datagen-invoices` answer key. Any other file is a refusal, so it goes to review."""
+    answers: dict[str, Answer] = {}
+    for line in (directory / "invoices_truth.jsonl").read_text("utf-8").splitlines():
+        r = json.loads(line)
+        answers[sha256_hex((directory / r["file"]).read_bytes())] = extraction_from_truth(r)
+
+    def answer(data: bytes, media_type: str) -> Answer:
+        return answers.get(sha256_hex(data)) or ProviderError(
+            "refused", "not in the fake answer key"
+        )
+
+    return FakeProvider(answer, model="fake")

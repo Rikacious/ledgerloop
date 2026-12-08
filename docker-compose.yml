@@ -1,4 +1,5 @@
-# Local development stack: Postgres 16 + recon-engine as one API and two workers.
+# Local development stack: Postgres 16 + recon-engine as one API and two workers,
+# plus the invoice extractor on :8090.
 # All three run the same image; ROLE picks what each process does (DOCUMENTATION §7.6).
 #   docker compose up --build
 #   curl http://localhost:8080/health
@@ -56,6 +57,32 @@ services:
       api:
         # The api service builds the shared image and applies migrations first.
         condition: service_started
+
+  # Invoice extractor (Python). Own schema `extractor` in the same Postgres (decision 30);
+  # approved invoices go to the api's POST /payables through its outbox (decision 31).
+  # The API key comes from your .env (compose reads it for ${...}); never from this file.
+  # EXTRACTOR_FAKE_DIR=/data/invoices answers from a datagen-invoices answer key instead of
+  # calling the LLM: development only, no key needed, no cost.
+  extractor:
+    build:
+      context: .
+      dockerfile: services/invoice-extractor/Dockerfile
+    image: ledgerloop/invoice-extractor
+    environment:
+      EXTRACTOR_DATABASE_URL: postgresql://ledgerloop:ledgerloop@db:5432/ledgerloop
+      RECON_URL: http://api:8080
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-claude-opus-5-5}
+      LLM_EFFORT: ${LLM_EFFORT:-medium}
+      USD_INR: ${USD_INR:-88.00}
+      EXTRACTOR_FAKE_DIR: ${EXTRACTOR_FAKE_DIR:-}
+    volumes:
+      - ./data:/data:ro
+    ports:
+      - "8090:8090"
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   pgdata:
