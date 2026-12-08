@@ -8,9 +8,10 @@
 //!    (e.g. from an overlapping export) are counted as `rows_duplicate`, not inserted twice.
 //!
 //! Flow: hash -> look up by hash (cheap; avoids re-parsing a re-upload) -> parse on a blocking
-//! thread -> one transaction: claim the hash, insert rows in UNNEST batches, insert row
-//! errors, record counts -> commit. Parsing happens before the transaction opens, so the
-//! transaction only holds locks while writing.
+//! thread -> one transaction: claim the hash, COPY the rows into a temp staging table and
+//! `INSERT ... SELECT ... ON CONFLICT DO NOTHING` from it (decision 21), insert row errors,
+//! record counts -> commit. Parsing happens before the transaction opens, so the transaction
+//! only holds locks while writing.
 
 use std::time::Instant;
 
@@ -25,8 +26,9 @@ use crate::ingest::orders::OrderRow;
 use crate::ingest::settlements::SettlementRow;
 use crate::ingest::{self, FileError, ImportKind, Parsed, RowError};
 
-/// Rows per INSERT statement. Each batch binds one array per column, so there are only
-/// ~10 parameters per statement whatever the batch size.
+/// Rows per UNNEST INSERT statement (row errors here, run results in `recon::store`). Each
+/// batch binds one array per column, so there are only ~10 parameters per statement
+/// whatever the batch size.
 pub const INSERT_BATCH_ROWS: usize = 5_000;
 /// Row errors returned inline in an import response; the rest via `GET /imports/{id}`.
 pub const RESPONSE_ERROR_LIMIT: i64 = 100;
@@ -151,7 +153,9 @@ pub async fn import_file(pool: &PgPool, new: NewImport) -> Result<ImportSummary,
         })
     })
     .await??;
+    let parse_ms = millis(started);
 
+    let writing = Instant::now();
     let mut tx = pool.begin().await?;
     let claimed: Option<i64> = sqlx::query_scalar(
         "INSERT INTO imports (kind, file_name, file_sha256, account_ref)
@@ -193,7 +197,7 @@ pub async fn import_file(pool: &PgPool, new: NewImport) -> Result<ImportSummary,
     let rejected = count(errors.len())?;
     let inserted = count(inserted)?;
     let duplicate = total - rejected - inserted;
-    let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let elapsed_ms = millis(started);
 
     let record: ImportRecord = sqlx::query_as(concat!(
         "UPDATE imports
@@ -212,7 +216,9 @@ pub async fn import_file(pool: &PgPool, new: NewImport) -> Result<ImportSummary,
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    let write_ms = millis(writing);
 
+    // parse_ms includes hashing and the duplicate-file lookup; write_ms is the transaction.
     tracing::info!(
         import_id,
         kind = %new.kind,
@@ -220,6 +226,8 @@ pub async fn import_file(pool: &PgPool, new: NewImport) -> Result<ImportSummary,
         inserted,
         duplicate,
         rejected,
+        parse_ms,
+        write_ms,
         elapsed_ms,
         "import completed"
     );
@@ -317,67 +325,81 @@ fn build_summary(r: ImportRecord, duplicate_file: bool, errors: Vec<RowError>) -
     }
 }
 
+fn millis(since: Instant) -> i64 {
+    i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
 fn count(n: usize) -> Result<i32, ImportError> {
     i32::try_from(n).map_err(|_| ImportError::Invalid("file has too many rows".into()))
 }
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+/// Bytes per CopyData message sent to Postgres.
+const COPY_CHUNK_BYTES: usize = 1 << 20;
+
+/// Loads `data` (COPY text format) into a fresh temp table: `create` makes it, `copy` is the
+/// `COPY ... FROM STDIN` statement. The table is dropped when the transaction commits.
+async fn copy_to_staging(
+    tx: &mut Tx<'_>,
+    create: &'static str,
+    copy: &'static str,
+    data: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(create).execute(&mut **tx).await?;
+    let mut copy_in = tx.copy_in_raw(copy).await?;
+    for chunk in data.chunks(COPY_CHUNK_BYTES) {
+        copy_in.send(chunk).await?;
+    }
+    copy_in.finish().await?;
+    Ok(())
+}
+
+// Each kind: COPY the parsed rows into a staging table, then one INSERT ... SELECT with the
+// same ON CONFLICT target as before (decision 21). The `ord` column keeps file order, so
+// when a key repeats inside one file the first occurrence wins, as with the UNNEST inserts.
+
 async fn insert_orders(
     tx: &mut Tx<'_>,
     import_id: i64,
     rows: &[OrderRow],
 ) -> Result<usize, sqlx::Error> {
-    let mut inserted = 0;
-    for chunk in rows.chunks(INSERT_BATCH_ROWS) {
-        let result = sqlx::query(
-            "INSERT INTO orders (order_id, created_at, business_date, customer_ref, amount_paise,
-                 payment_method, payment_id, status, refunded_paise, import_id)
-             SELECT u.*, $10
-             FROM UNNEST($1::text[], $2::timestamptz[], $3::date[], $4::text[], $5::int8[],
-                         $6::text[], $7::text[], $8::text[], $9::int8[]) AS u
-             ON CONFLICT (order_id) DO NOTHING",
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.order_id.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|r| r.created_at).collect::<Vec<_>>())
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.business_date)
-                .collect::<Vec<NaiveDate>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.customer_ref.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|r| r.amount_paise).collect::<Vec<_>>())
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.payment_method.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.payment_id.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|r| r.status.as_str()).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.refunded_paise).collect::<Vec<_>>())
-        .bind(import_id)
-        .execute(&mut **tx)
-        .await?;
-        inserted += result.rows_affected() as usize;
+    let mut w = CopyText::with_capacity(rows.len() * 160);
+    for r in rows {
+        w.text(&r.order_id);
+        w.timestamp(r.created_at);
+        w.date(r.business_date);
+        w.text(&r.customer_ref);
+        w.int(r.amount_paise);
+        w.text(&r.payment_method);
+        w.text(&r.payment_id);
+        w.text(&r.status);
+        w.int(r.refunded_paise);
+        w.end_row();
     }
-    Ok(inserted)
+    copy_to_staging(
+        tx,
+        "CREATE TEMP TABLE stage_orders (
+             ord bigint GENERATED ALWAYS AS IDENTITY, order_id text, created_at timestamptz,
+             business_date date, customer_ref text, amount_paise int8, payment_method text,
+             payment_id text, status text, refunded_paise int8) ON COMMIT DROP",
+        "COPY stage_orders (order_id, created_at, business_date, customer_ref, amount_paise,
+             payment_method, payment_id, status, refunded_paise) FROM STDIN",
+        w.as_bytes(),
+    )
+    .await?;
+    let result = sqlx::query(
+        "INSERT INTO orders (order_id, created_at, business_date, customer_ref, amount_paise,
+             payment_method, payment_id, status, refunded_paise, import_id)
+         SELECT order_id, created_at, business_date, customer_ref, amount_paise,
+                payment_method, payment_id, status, refunded_paise, $1
+         FROM stage_orders ORDER BY ord
+         ON CONFLICT (order_id) DO NOTHING",
+    )
+    .bind(import_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() as usize)
 }
 
 async fn insert_settlements(
@@ -385,62 +407,49 @@ async fn insert_settlements(
     import_id: i64,
     rows: &[SettlementRow],
 ) -> Result<usize, sqlx::Error> {
-    let mut inserted = 0;
-    for chunk in rows.chunks(INSERT_BATCH_ROWS) {
-        let result = sqlx::query(
-            "INSERT INTO settlement_lines (txn_id, txn_type, payment_id, order_ref, settlement_id,
-                 settlement_utr, settled_on, txn_at, method, gross_paise, fee_paise, gst_paise,
-                 net_paise, import_id)
-             SELECT u.*, $14
-             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
-                         $7::date[], $8::timestamptz[], $9::text[], $10::int8[], $11::int8[],
-                         $12::int8[], $13::int8[]) AS u
-             ON CONFLICT (txn_id) DO NOTHING",
-        )
-        .bind(chunk.iter().map(|r| r.txn_id.as_str()).collect::<Vec<_>>())
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.txn_type.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.payment_id.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.order_ref.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.settlement_id.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.settlement_utr.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|r| r.settled_on).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.txn_at).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.method.as_str()).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.gross_paise).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.fee_paise).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.gst_paise).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.net_paise).collect::<Vec<_>>())
-        .bind(import_id)
-        .execute(&mut **tx)
-        .await?;
-        inserted += result.rows_affected() as usize;
+    let mut w = CopyText::with_capacity(rows.len() * 200);
+    for r in rows {
+        w.text(&r.txn_id);
+        w.text(r.txn_type.as_str());
+        w.text(&r.payment_id);
+        w.text(&r.order_ref);
+        w.text(&r.settlement_id);
+        w.opt_text(r.settlement_utr.as_deref());
+        w.date(r.settled_on);
+        w.timestamp(r.txn_at);
+        w.text(&r.method);
+        w.int(r.gross_paise);
+        w.int(r.fee_paise);
+        w.int(r.gst_paise);
+        w.int(r.net_paise);
+        w.end_row();
     }
-    Ok(inserted)
+    copy_to_staging(
+        tx,
+        "CREATE TEMP TABLE stage_settlements (
+             ord bigint GENERATED ALWAYS AS IDENTITY, txn_id text, txn_type text,
+             payment_id text, order_ref text, settlement_id text, settlement_utr text,
+             settled_on date, txn_at timestamptz, method text, gross_paise int8,
+             fee_paise int8, gst_paise int8, net_paise int8) ON COMMIT DROP",
+        "COPY stage_settlements (txn_id, txn_type, payment_id, order_ref, settlement_id,
+             settlement_utr, settled_on, txn_at, method, gross_paise, fee_paise, gst_paise,
+             net_paise) FROM STDIN",
+        w.as_bytes(),
+    )
+    .await?;
+    let result = sqlx::query(
+        "INSERT INTO settlement_lines (txn_id, txn_type, payment_id, order_ref, settlement_id,
+             settlement_utr, settled_on, txn_at, method, gross_paise, fee_paise, gst_paise,
+             net_paise, import_id)
+         SELECT txn_id, txn_type, payment_id, order_ref, settlement_id, settlement_utr,
+                settled_on, txn_at, method, gross_paise, fee_paise, gst_paise, net_paise, $1
+         FROM stage_settlements ORDER BY ord
+         ON CONFLICT (txn_id) DO NOTHING",
+    )
+    .bind(import_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() as usize)
 }
 
 async fn insert_bank(
@@ -449,46 +458,42 @@ async fn insert_bank(
     account_ref: &str,
     rows: &[BankRow],
 ) -> Result<usize, sqlx::Error> {
-    let mut inserted = 0;
-    for chunk in rows.chunks(INSERT_BATCH_ROWS) {
-        let result = sqlx::query(
-            "INSERT INTO bank_transactions (row_fingerprint, txn_date, value_date, narration,
-                 ref_no, debit_paise, credit_paise, balance_paise, account_ref, import_id)
-             SELECT u.*, $9, $10
-             FROM UNNEST($1::bytea[], $2::date[], $3::date[], $4::text[], $5::text[],
-                         $6::int8[], $7::int8[], $8::int8[]) AS u
-             ON CONFLICT (account_ref, row_fingerprint) DO NOTHING",
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.fingerprint.to_vec())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|r| r.txn_date).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.value_date).collect::<Vec<_>>())
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.narration.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|r| r.ref_no.as_deref())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|r| r.debit_paise).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.credit_paise).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.balance_paise).collect::<Vec<_>>())
-        .bind(account_ref)
-        .bind(import_id)
-        .execute(&mut **tx)
-        .await?;
-        inserted += result.rows_affected() as usize;
+    let mut w = CopyText::with_capacity(rows.len() * 200);
+    for r in rows {
+        w.bytea(&r.fingerprint);
+        w.date(r.txn_date);
+        w.date(r.value_date);
+        w.text(&r.narration);
+        w.opt_text(r.ref_no.as_deref());
+        w.int(r.debit_paise);
+        w.int(r.credit_paise);
+        w.int(r.balance_paise);
+        w.end_row();
     }
-    Ok(inserted)
+    copy_to_staging(
+        tx,
+        "CREATE TEMP TABLE stage_bank (
+             ord bigint GENERATED ALWAYS AS IDENTITY, row_fingerprint bytea, txn_date date,
+             value_date date, narration text, ref_no text, debit_paise int8,
+             credit_paise int8, balance_paise int8) ON COMMIT DROP",
+        "COPY stage_bank (row_fingerprint, txn_date, value_date, narration, ref_no,
+             debit_paise, credit_paise, balance_paise) FROM STDIN",
+        w.as_bytes(),
+    )
+    .await?;
+    let result = sqlx::query(
+        "INSERT INTO bank_transactions (row_fingerprint, txn_date, value_date, narration,
+             ref_no, debit_paise, credit_paise, balance_paise, account_ref, import_id)
+         SELECT row_fingerprint, txn_date, value_date, narration, ref_no, debit_paise,
+                credit_paise, balance_paise, $1, $2
+         FROM stage_bank ORDER BY ord
+         ON CONFLICT (account_ref, row_fingerprint) DO NOTHING",
+    )
+    .bind(account_ref)
+    .bind(import_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() as usize)
 }
 
 async fn insert_errors(
@@ -519,4 +524,113 @@ async fn insert_errors(
         .await?;
     }
     Ok(())
+}
+
+/// Rows in PostgreSQL's COPY **text** format: tab-separated columns, one row per line, `\N`
+/// for NULL, and backslash escapes for `\`, tab, newline and carriage return.
+///
+/// Text rather than CSV format because it keeps NULL and the empty string apart without
+/// per-column options: `\N` is NULL, an empty field is `''`.
+struct CopyText {
+    buf: Vec<u8>,
+    row_started: bool,
+}
+
+impl CopyText {
+    fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+            row_started: false,
+        }
+    }
+
+    fn sep(&mut self) {
+        if self.row_started {
+            self.buf.push(b'\t');
+        }
+        self.row_started = true;
+    }
+
+    fn text(&mut self, value: &str) {
+        self.sep();
+        for b in value.bytes() {
+            match b {
+                b'\\' => self.buf.extend_from_slice(b"\\\\"),
+                b'\t' => self.buf.extend_from_slice(b"\\t"),
+                b'\n' => self.buf.extend_from_slice(b"\\n"),
+                b'\r' => self.buf.extend_from_slice(b"\\r"),
+                _ => self.buf.push(b),
+            }
+        }
+    }
+
+    fn opt_text(&mut self, value: Option<&str>) {
+        match value {
+            Some(v) => self.text(v),
+            None => {
+                self.sep();
+                self.buf.extend_from_slice(b"\\N");
+            }
+        }
+    }
+
+    fn int(&mut self, value: i64) {
+        self.sep();
+        self.buf.extend_from_slice(value.to_string().as_bytes());
+    }
+
+    fn date(&mut self, value: NaiveDate) {
+        self.sep();
+        self.buf.extend_from_slice(value.to_string().as_bytes());
+    }
+
+    /// RFC 3339 with an explicit offset, so the session time zone can't change its meaning.
+    fn timestamp(&mut self, value: DateTime<Utc>) {
+        self.sep();
+        self.buf.extend_from_slice(value.to_rfc3339().as_bytes());
+    }
+
+    /// bytea in hex form, `\x...`, with the backslash escaped for the text format.
+    fn bytea(&mut self, value: &[u8]) {
+        self.sep();
+        self.buf.extend_from_slice(b"\\\\x");
+        for b in value {
+            self.buf.extend_from_slice(format!("{b:02x}").as_bytes());
+        }
+    }
+
+    fn end_row(&mut self) {
+        self.buf.push(b'\n');
+        self.row_started = false;
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn copy_text_escapes_and_marks_nulls() {
+        let mut w = CopyText::with_capacity(0);
+        w.text("a\tb\\c\nd\re");
+        w.opt_text(None);
+        w.opt_text(Some(""));
+        w.int(-4_200);
+        w.date(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
+        w.timestamp(Utc.with_ymd_and_hms(2026, 11, 1, 4, 30, 0).unwrap());
+        w.bytea(&[0x00, 0xab]);
+        w.end_row();
+        w.text("next");
+        w.end_row();
+        assert_eq!(
+            String::from_utf8(w.as_bytes().to_vec()).unwrap(),
+            "a\\tb\\\\c\\nd\\re\t\\N\t\t-4200\t2026-11-01\t2026-11-01T04:30:00+00:00\t\\\\x00ab\nnext\n"
+        );
+    }
 }

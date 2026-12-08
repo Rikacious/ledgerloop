@@ -89,7 +89,7 @@ As built (week 3):
 flowchart LR
     G["tools/datagen<br/>(synthetic CSVs + ground truth)"] -->|"curl POST /imports"| API
     C[Client] -->|HTTP :8080| API["recon-engine ROLE=api<br/>(Rust, axum)"]
-    API -->|"import: parse, validate, UNNEST insert"| DB[(PostgreSQL 16)]
+    API -->|"import: parse, validate, COPY → staging → INSERT"| DB[(PostgreSQL 16)]
     API -->|"POST /reconciliations: INSERT INTO jobs"| DB
     W["recon-engine ROLE=worker × 2<br/>(same image)"] -->|"claim: FOR UPDATE SKIP LOCKED;<br/>heartbeat; load snapshot → reconcile() → write"| DB
     API -.->|startup: sqlx::migrate!| DB
@@ -313,7 +313,7 @@ The settlement check is only for **internal consistency**. Whether the fee itsel
 
 **Rejected-row report:** each `RowError` holds the 1-based line number (line 1 is the header), the raw line text and a reason that names the column, e.g. `amount: amount "433.005" has more than 2 decimal places`.
 
-**Import flow** (`src/importer.rs`; no HTTP code, so a week 3 background job can call it directly):
+**Import flow** (`src/importer.rs`; no HTTP code, so a background job could call it directly):
 
 ```
 SHA-256(file) → already imported? → return the original import (duplicate_file: true); nothing parsed or written
@@ -321,17 +321,27 @@ SHA-256(file) → already imported? → return the original import (duplicate_fi
              → BEGIN
                  INSERT INTO imports … ON CONFLICT (kind, file_sha256) DO NOTHING RETURNING id
                    (no id → a concurrent upload of the same file won: roll back, return that import)
-                 INSERT … SELECT FROM UNNEST($1::text[], …) ON CONFLICT (<natural key>) DO NOTHING
-                   in batches of 5,000 rows; rows_affected = inserted
-                 INSERT the row errors (same UNNEST batching)
+                 CREATE TEMP TABLE stage_<kind> (ord identity, <columns>) ON COMMIT DROP
+                 COPY stage_<kind> (<columns>) FROM STDIN          -- text format, 1 MiB messages
+                 INSERT INTO <table> SELECT … FROM stage_<kind> ORDER BY ord
+                   ON CONFLICT (<natural key>) DO NOTHING; rows_affected = inserted
+                 INSERT the row errors (UNNEST batches of 5,000)
                  UPDATE imports SET counts, elapsed_ms
                COMMIT
 ```
 
+Since week 3 the rows go in through `COPY` (decision 21; until then, batched `INSERT … SELECT FROM UNNEST(…)`, decision 9).
+- The parsed, validated rows are serialised in memory to PostgreSQL's COPY **text** format: tab-separated, `\N` for NULL, and backslash escapes for `\`, tab and newlines. Text format keeps NULL and the empty string apart without per-column options, which CSV format doesn't.
+- They are streamed into a temp staging table, and one `INSERT … SELECT … ON CONFLICT` moves them into the real table.
+- The staging table's `ord` column preserves file order, so when a natural key repeats inside one file the first occurrence wins, exactly as before.
+- Idempotency and the counts are unchanged; all week 1 import tests pass as they were.
+
+The import log line now splits the time into `parse_ms` (hashing, duplicate lookup and parsing) and `write_ms` (the whole transaction). Measured at 100k rows: parse 53–140 ms, write 5.8–6.7 s (§13, J-009).
+
 - **Parsing happens before the transaction opens**, so the transaction only holds locks while writing.
 - **One transaction per file:** a failure (e.g. the database restarting mid-import) leaves no partial import behind. Retrying is safe, because nothing was claimed.
 - **Counts:** `rows_total = inserted + duplicate + rejected`, enforced by the `imports_counts_add_up` constraint. `rows_duplicate` counts valid rows already stored under their natural key, e.g. from an overlapping export.
-- **Each `UNNEST` batch binds one array per column**, so a 5,000-row INSERT has about 10 parameters (Postgres allows at most 65,535 per statement).
+- **Row errors still use `UNNEST` batches,** which bind one array per column, so a 5,000-row INSERT has about 10 parameters (Postgres allows at most 65,535 per statement).
 - **Explicit `ON CONFLICT (<key>)` targets:** only the natural key is treated as a duplicate. Any other constraint violation still raises an error instead of being silently dropped.
 - **Static SQL only:** sqlx 0.9 accepts only `&'static str` SQL, so queries can't be built from runtime strings. The shared column list is spliced in with `concat!`.
 - **Rows containing a NUL byte are rejected:** Postgres `text` can't store NUL, so one such row would otherwise fail the whole import.
@@ -787,6 +797,8 @@ API=http://localhost:8080 OUT=data/eval-utr50 DATAGEN_ARGS="--utr-missing-rate 0
 
 To keep a benchmark database intact, point a second API at its own database, e.g. `createdb ledgerloop_eval` and run the API with `DATABASE_URL=…/ledgerloop_eval BIND_ADDR=127.0.0.1:8081`.
 
+**Benchmark imports:** `API=http://localhost:8082 DB=ledgerloop_bench DIR=data/bench-100k RUNS=3 bash scripts/bench_import.sh`. It truncates `DB` before every run (it refuses `ledgerloop`), so point a separate API at a scratch database first, e.g. `docker run -d --network ledgerloop_default -e DATABASE_URL=postgres://ledgerloop:ledgerloop@db:5432/ledgerloop_bench -e ROLE=api -p 8082:8080 ledgerloop/recon-engine`.
+
 **Add a migration:** `cd services/recon-engine && sqlx migrate add <name>`. The new file is picked up on the next build (`build.rs`) and applied at the next startup.
 
 ## 11. Testing strategy
@@ -967,7 +979,21 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - Only 3 batch mismatches and 4 orphan credits exist at 100k, so those two rows are thin evidence. The half-UTR run is the better test of the fallback passes.
 - `elapsed_ms` again reads slightly above curl's time (J-004).
 
-**Baseline insert method:** batched `UNNEST` inserts (decision 9). Week 3 will profile this path (parse vs insert split) and compare it with `COPY`.
+**Baseline insert method:** batched `UNNEST` inserts (decision 9), replaced by `COPY` in week 3 (below).
+
+**Import, week 3: COPY vs UNNEST** (M1, 2026-12-08). Both were measured on the same day with `scripts/bench_import.sh`: release image, API alone against a dedicated `ledgerloop_bench` database, all import tables truncated before each of 3 runs, curl `time_total`. Dataset: bench-100k (seed 42), as in week 1.
+
+| File | UNNEST (image of commit `ae47a1d`) | COPY (this change) | Server split with COPY (3 runs) |
+|---|---|---|---|
+| orders, 100,100 rows | median **5.84 s** (6.12, 5.69, 5.84) = 17,140 rows/s | median **5.72 s** (6.43, 5.72, 5.60) = 17,500 rows/s | parse 53–86 ms, write 5,805–6,632 ms |
+| settlements, 102,633 rows | median **6.87 s** (6.87, 6.52, 7.01) = 14,940 rows/s | median **6.56 s** (6.56, 6.60, 6.42) = 15,650 rows/s | parse 95–140 ms, write 6,615–6,693 ms |
+| bank, 48 rows | 0.023–0.081 s | 0.027–0.072 s | n/a |
+
+- **COPY saved only 2–5%.** The write time is spent inside Postgres, per row, whatever the insert method. `EXPLAIN ANALYZE` on 100k orders (J-009) finds two causes:
+  - the `import_id` foreign-key trigger: 2.5–3.2 s;
+  - the `UNIQUE (order_id)` index comparing text with the `en_US.utf8` collation: 3,184 ms for the insert against 637 ms with the same index using `COLLATE "C"` (425 ms with no indexes at all).
+  Both are pending decisions for the week 3 checkpoint.
+- The same UNNEST code path measured 5.84 / 6.87 s today against 4.66 / 5.39 s on 2026-12-07. Day-to-day variance on this machine (Docker Desktop's WSL2 VM) is therefore around 25%, which is why before and after were measured on the same day.
 
 ## 14. Design decisions
 
@@ -983,7 +1009,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 6 | Realistic Indian input formats, one per source, with fictional names (gateway "DemoPG") | Simplified clean formats (ISO dates, paise, UTR always present) | Ingestion has to handle real messiness: Indian digit grouping, DD/MM/YYYY, blank UTRs, IST offsets. Better interview material. Sub-choices: bank debit/credit in separate columns; settlement report as one file with one row per transaction; refunds inline in orders. | 2026-12-07 |
 | 7 | Bank row natural key = SHA-256 of (account, value date, narration, ref, debit, credit, **closing balance**) | Fingerprint + occurrence count within the file; no row-level dedup | Bank rows have no id and UTR is often blank. The running balance changes after every row, so two genuinely identical payments still get different keys, while the same row in an overlapping statement gets the same key. Relies on the bank exporting a balance column. | 2026-12-07 |
 | 8 | Typed table per source + `imports` / `import_errors`, unique natural keys | Raw JSONB staging, then typed tables | Constraints enforce correctness at the database; matcher SQL stays simple and indexable. Cost: a parser bug fix needs the file re-uploaded. | 2026-12-07 |
-| 9 | Week 1 bulk insert = batched `INSERT … SELECT FROM UNNEST(…) ON CONFLICT DO NOTHING` | Row-by-row INSERT; COPY via staging table | A reasonable baseline that also handles natural-key dedup in one statement. Week 3's COPY then gives an honest before/after number. | 2026-12-07 |
+| 9 | Week 1 bulk insert = batched `INSERT … SELECT FROM UNNEST(…) ON CONFLICT DO NOTHING` | Row-by-row INSERT; COPY via staging table | A reasonable baseline that also handles natural-key dedup in one statement. Week 3's COPY then gives an honest before/after number. *Superseded by decision 21.* | 2026-12-07 |
 | 10 | Generator: a net-negative batch becomes a bank **debit** ("refund recovery") | No bank row for non-positive batches | At the end of the window only refunds settle, so batches go negative; with no bank row, the matcher would raise false "unmatched batch" exceptions. Now every batch has exactly one bank row equal to its net. Found by a failing invariant test; see J-002. | 2026-12-07 |
 | 11 | Anomaly counts are exact (`round(rate × population)`), with at most one anomaly per entity | Independent coin flip per entity | Exact counts make tests deterministic, and one cause per entity makes precision/recall unambiguous. | 2026-12-07 |
 | 12 | Matcher = pure Rust function over in-memory structs; read once, write results in UNNEST batches | Set-based SQL (`INSERT … SELECT` joins per stage); hybrid (SQL for exact keys, Rust for the rest) | Unit- and property-testable without a database, deterministic, and the one-to-one assignment in the fallback passes is natural in code but awkward in SQL. Week 3's subset-sum needs Rust anyway. Cost: memory proportional to one run's data. | 2026-12-07 |
@@ -994,6 +1020,7 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. | 2026-12-07 |
 | 18 | Many-to-one (Stage 4): day totals first, then an exact meet-in-the-middle subset-sum over the leftover batches in the window, capped at 30 candidates, accepted only with exactly one solution | Day totals only; greedy accumulation by date; integer programming / a global assignment over all rows | Day totals catch the common case cheaply; the subset search catches sweeps that span days or skip a cycle. Requiring a unique exact solution keeps the "never guess" rule of decision 14. MITM makes 30 candidates cost 2 × 2^15 sums instead of 2^30. A global assignment is NP-hard and buys nothing measurable over a fixed processing order. The generator gained payout cycles and sweeps, with `payouts.csv` as the answer key, to test it. | 2026-12-08 |
 | 19 | Background jobs: one binary with a `ROLE` flag (`api`, `worker`, `all`); a Postgres `jobs` table claimed with `FOR UPDATE SKIP LOCKED`; 60 s leases with 20 s heartbeats; `attempts` as the fencing token; 3 attempts with 5 s × 2^n backoff (cap 5 min, ±20% jitter) | A separate worker binary; in-process background tasks in the API only; an external queue (Redis, RabbitMQ) | One image to build, test and deploy, scaled per role in compose. Postgres is already there and gives transactional enqueueing with no new infrastructure; SKIP LOCKED makes it a correct multi-consumer queue at this volume. Leases plus fencing survive worker crashes and stalls without a coordinator. | 2026-12-08 |
+| 21 | Import rows with `COPY` (text format) into a temp staging table, then `INSERT … SELECT … ORDER BY ord ON CONFLICT DO NOTHING`, in the import's one transaction | Keep UNNEST batches; `COPY` straight into the target table | COPY is Postgres's bulk-load path. Staging keeps the natural-key dedup and the exact `rows_inserted` count, which a direct COPY can't do (it fails on the first duplicate). **Measured:** only 2–5% faster at 100k, because the cost is per-row work inside the table (J-009), not the transfer. | 2026-12-08 |
 | 20 | Exception status in an `exception_states` table keyed by the stable `exception_key`, plus an append-only `exception_events` history | A status column on `exceptions`, copied forward into each new run; a status column updated in place across runs | Runs stay immutable snapshots, and a status survives any number of runs with no copy step that could miss or duplicate. The key already identifies "the same problem" (week 2). One row per key keeps PATCH a single-row update under a row lock. | 2026-12-08 |
 
 ## 15. Security and privacy

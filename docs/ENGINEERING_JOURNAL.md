@@ -26,6 +26,7 @@
 | [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (deferred to week 3) | > 1 h |
 | [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | > 1 h |
 | [J-008](#j-008-recon-eval-crashed-printing--on-windows) | 2026-12-07 | 2 | eval | `recon-eval` crashed printing "₹" on a Windows console (cp1252) | resolved | ~15–30 min |
+| [J-009](#j-009-copy-made-imports-only-2-5-faster-the-time-was-in-an-fk-check-and-a-collation-aware-index) | 2026-12-08 | 3 | ingestion | COPY instead of UNNEST saved only 2–5%: ~95% of import time is an FK trigger and a collation-aware unique index | open (decision at the week 3 checkpoint) | _to confirm_ |
 
 ## Session log
 
@@ -439,6 +440,68 @@ Re-scoring the same run printed the full table; CI (Linux) prints the identical 
 A test that captures output doesn't test the terminal: any non-ASCII output needs an explicit encoding.
 
 ---
+
+### J-009: COPY made imports only 2–5% faster; the time was in an FK check and a collation-aware index
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 3
+- **Component:** ingestion (`importer.rs`), schema
+- **Severity:** major (performance)
+- **Time spent:** _to confirm with the developer_
+
+**Context**
+Week 3 step 5 replaced the batched `UNNEST` inserts (decision 9) with `COPY` into a temp staging table followed by `INSERT … SELECT … ON CONFLICT DO NOTHING` (decision 21). The expectation was a clear speed-up for the 100k import.
+
+**Problem**
+Same protocol as week 1 (`scripts/bench_import.sh`: release image, dedicated `ledgerloop_bench` database, empty tables before each of 3 runs, curl `time_total`), measured on the same day for both methods:
+
+| 100k file | UNNEST (median of 3) | COPY (median of 3) |
+|---|---|---|
+| orders (100,100 rows) | 5.84 s (6.12, 5.69, 5.84) | 5.72 s (6.43, 5.72, 5.60) |
+| settlements (102,633 rows) | 6.87 s (6.87, 6.52, 7.01) | 6.56 s (6.56, 6.60, 6.42) |
+
+The new parse/write split in the import log showed parsing at 53–140 ms and the write transaction at 5.8–6.7 s. The insert method was never the bottleneck.
+
+Today's UNNEST numbers are also about 25% slower than week 1's recorded 4.66 s and 5.39 s, with the same code path. That's why both methods were measured on the same day rather than against the old baseline.
+
+**Investigation**
+1. `EXPLAIN ANALYZE` of the orders `INSERT … SELECT` (in a rolled-back transaction, after `DELETE FROM orders`):
+   ```
+   Trigger for constraint orders_import_id_fkey: time=2550.898 calls=100000
+   Execution Time: 6197.676 ms
+   ```
+   The FK on `import_id` is one cost (~25 µs per row). **Dead end:** the remaining 3.6 s was inflated, because the `DELETE` in the same transaction left 100k dead entries in the unique index for `ON CONFLICT` to check.
+2. A fresh logged copy (`CREATE TABLE o2 (LIKE orders INCLUDING ALL)`, no FK): 3.5–4.2 s. Adding the FK: 6.5–7.7 s, with the trigger at 3.1–3.2 s. So even without the FK the insert took ~35 µs per row, while J-006 measured ~2.6 µs per row for match rows.
+3. Building up the table one piece at a time (`EXPLAIN ANALYZE`, 100k rows, one run each):
+
+   | Table | Execution time |
+   |---|---|
+   | no indexes, no constraints | 425 ms |
+   | + primary key (`id`) | 613 ms |
+   | + `UNIQUE (order_id)`, database collation `en_US.utf8` | 3,184 ms |
+   | the same unique index with `COLLATE "C"` instead | 637 ms |
+
+**Root cause**
+Two per-row costs, both inside Postgres and both independent of how the rows arrive:
+- **The unique index on a text natural key compares with the database collation** (`en_US.utf8`). Each B-tree comparison goes through locale-aware string collation instead of a byte comparison. Over ~17 comparisons per insert, that is ~2.6 s per 100k rows. The `postgres:16-alpine` image uses musl libc; whether its collation implementation is especially slow wasn't checked.
+- **The FK `import_id → imports(id)`** runs a trigger per row (`SELECT … FOR KEY SHARE` on the one `imports` row): 2.5–3.2 s per 100k rows, the same mechanism as J-006.
+
+**Options considered** (for the week 3 checkpoint; nothing changed yet)
+
+| Option | Pros | Cons |
+|---|---|---|
+| `COLLATE "C"` on the natural-key text columns (`order_id`, `txn_id`, …), or on the whole database | Byte comparison is the right semantics for machine ids, and it was measured ~5× faster for this index | Changes sort order for those columns (irrelevant for ids); needs a migration that rebuilds the indexes |
+| Drop the `import_id` FK | Removes ~2.5–3 s per 100k rows | Integrity by construction (the `imports` row is created in the same transaction); same trade-off as J-006 |
+| Keep both | Database-enforced integrity, locale-aware text everywhere | ~6 s per 100k rows: about 60 s per 1M-order file if it scales linearly (not measured) |
+
+**Resolution**
+_Open._ COPY stays (decision 21, all import tests pass on it), and the parse/write split is now logged on every import. The FK and collation choices go to the developer at the week 3 checkpoint, with the 1M numbers.
+
+**Verification**
+_To do after the decision:_ re-run `scripts/bench_import.sh` (3 runs, 100k), then 1M.
+
+**Lesson / interview takeaway**
+Profile before optimising. The change that "obviously" mattered (the wire protocol: COPY vs parameter arrays) moved the numbers by 2–5%. The real costs were per-row work inside the database: an FK trigger and locale-aware string comparison in a unique index. Building the table up one index and constraint at a time found that second cost in four queries.
 
 ## Week reviews
 
