@@ -6,14 +6,23 @@ config always produces byte-identical files):
     -> inject_bank_anomalies -> make_bank_rows
 
 Simplifications (documented in DOCUMENTATION.md section 12):
-- one gateway ("DemoPG"), one bank account, one settlement batch per calendar day;
+- one gateway ("DemoPG"), one bank account;
+- `cycles_per_day` settlement batches per calendar day (default 1), split by the time of day
+  of each transaction;
 - settlement lag counts calendar days (no bank holidays);
 - every batch produces exactly one bank row equal to its net: a credit normally, or a debit
   ("refund recovery") when refunds exceed payments, which happens at the end of the window
-  after orders stop but refunds keep settling.
+  after orders stop but refunds keep settling;
+- except with `sweep_rate > 0`: some no-UTR credits become "sweeps" that pay 2-4 batches
+  settled within 2 days as one credit with no UTR (`payouts.csv` says which).
+
+The defaults (1 cycle, no sweeps) draw exactly the same random numbers as before these options
+existed, so earlier datasets and fixtures reproduce byte for byte. Sweeps use their own random
+stream for the same reason.
 """
 
 import random
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -26,7 +35,7 @@ from datagen.anomalies import (
     inject_bank_anomalies,
     inject_line_anomalies,
 )
-from datagen.model import BankRow, Batch, Order, Refund, SettlementLine
+from datagen.model import BankRow, Batch, Order, Payout, Refund, SettlementLine
 from datagen.rules import (
     GATEWAY_DEBIT_NARRATION,
     GATEWAY_NARRATION,
@@ -55,6 +64,13 @@ class Config:
     utr_missing_rate: float = 0.10
     opening_balance_paise: int = 5_00_000_00  # Rs 5,00,000.00
     anomaly_rates: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_RATES))
+    cycles_per_day: int = 1  # settlement batches per day
+    sweep_rate: float = 0.0  # share of no-UTR credits that become multi-batch sweeps
+
+
+MAX_CYCLES_PER_DAY = 24
+SWEEP_WINDOW_DAYS = 2  # a sweep's batches settled at most this many days apart
+SWEEP_MAX_BATCHES = 4
 
 
 @dataclass(slots=True)
@@ -65,6 +81,7 @@ class Dataset:
     batches: list[Batch]
     bank_rows: list[BankRow]
     ground_truth: list[Anomaly]
+    payouts: list[Payout] = field(default_factory=list)
 
 
 def generate(config: Config) -> Dataset:
@@ -73,17 +90,21 @@ def generate(config: Config) -> Dataset:
     unknown = set(config.anomaly_rates) - set(DEFAULT_RATES)
     if unknown:
         raise ValueError(f"unknown anomaly types: {sorted(unknown)}")
+    if not 1 <= config.cycles_per_day <= MAX_CYCLES_PER_DAY:
+        raise ValueError(f"cycles_per_day must be between 1 and {MAX_CYCLES_PER_DAY}")
+    if not 0.0 <= config.sweep_rate <= 1.0:
+        raise ValueError("sweep_rate must be between 0 and 1")
     rates = {**{t: 0.0 for t in DEFAULT_RATES}, **config.anomaly_rates}
 
     rng = random.Random(config.seed)
     orders, refunds = make_orders(rng, config)
     lines = make_settlement_lines(orders, refunds)
     lines, truth = inject_line_anomalies(rng, orders, lines, rates)
-    batches = assign_batches(rng, lines)
+    batches = assign_batches(rng, lines, config.cycles_per_day)
     mismatch, orphans, bank_truth = inject_bank_anomalies(
         rng, batches, rates, config.utr_missing_rate
     )
-    bank_rows, batch_bank_row = make_bank_rows(rng, config, batches, mismatch, orphans)
+    bank_rows, batch_bank_row, payouts = make_bank_rows(rng, config, batches, mismatch, orphans)
 
     # Fill in references that only exist after batching and bank generation.
     settlement_of = {s.txn_id: s.settlement_id for s in lines}
@@ -96,7 +117,7 @@ def generate(config: Config) -> Dataset:
     for i, anomaly in enumerate(truth, start=1):
         anomaly.anomaly_id = f"A-{i:06d}"
 
-    return Dataset(config.seed, orders, lines, batches, bank_rows, truth)
+    return Dataset(config.seed, orders, lines, batches, bank_rows, truth, payouts)
 
 
 def make_orders(rng: random.Random, config: Config) -> tuple[list[Order], list[Refund]]:
@@ -208,19 +229,36 @@ def make_settlement_lines(orders: list[Order], refunds: list[Refund]) -> list[Se
     return lines
 
 
-def assign_batches(rng: random.Random, lines: list[SettlementLine]) -> list[Batch]:
-    """One payout per settlement day. Expects `lines` sorted by settled_on."""
+def assign_batches(
+    rng: random.Random, lines: list[SettlementLine], cycles_per_day: int = 1
+) -> list[Batch]:
+    """`cycles_per_day` payouts per settlement day. Expects `lines` sorted by settled_on.
+
+    A line goes to the cycle its transaction time falls in (IST time of day split into equal
+    slots), so batch k of a day holds that day's transactions from slot k. Cycles with no lines
+    produce no batch, so suffixes can skip numbers. One UTR is drawn per batch, in order.
+    """
     batches: list[Batch] = []
     for settled_on, group in groupby(lines, key=lambda line: line.settled_on):
-        settlement_id = f"setl_{settled_on:%Y%m%d}_01"
-        utr = f"DPGN{settled_on:%y%m%d}{rng.randrange(1_000_000):06d}"  # 16 characters
-        net = 0
+        by_cycle: dict[int, list[SettlementLine]] = defaultdict(list)
         for line in group:
-            line.settlement_id = settlement_id
-            line.settlement_utr = utr
-            net += line.net_paise
-        batches.append(Batch(settlement_id, utr, settled_on, net))
+            by_cycle[_cycle_of(line.txn_at, cycles_per_day)].append(line)
+        for cycle in sorted(by_cycle):
+            settlement_id = f"setl_{settled_on:%Y%m%d}_{cycle + 1:02d}"
+            utr = f"DPGN{settled_on:%y%m%d}{rng.randrange(1_000_000):06d}"  # 16 characters
+            net = 0
+            for line in by_cycle[cycle]:
+                line.settlement_id = settlement_id
+                line.settlement_utr = utr
+                net += line.net_paise
+            batches.append(Batch(settlement_id, utr, settled_on, net))
     return batches
+
+
+def _cycle_of(txn_at: datetime, cycles_per_day: int) -> int:
+    local = txn_at.astimezone(IST)
+    seconds = local.hour * 3_600 + local.minute * 60 + local.second
+    return seconds * cycles_per_day // 86_400
 
 
 @dataclass(slots=True)
@@ -230,7 +268,7 @@ class _Entry:
     ref_no: str
     debit: int
     credit: int
-    settlement_id: str = ""
+    settlement_ids: tuple[str, ...] = ()
 
 
 def make_bank_rows(
@@ -239,8 +277,9 @@ def make_bank_rows(
     batches: list[Batch],
     mismatch: dict[str, int] | None = None,
     orphans: Iterable[OrphanCredit] = (),
-) -> tuple[list[BankRow], dict[str, BankRow]]:
-    """Bank statement rows, plus the bank row of each settlement batch (by settlement_id)."""
+) -> tuple[list[BankRow], dict[str, BankRow], list[Payout]]:
+    """Bank statement rows, the bank row of each settlement batch (by settlement_id), and the
+    payout answer key (one entry per gateway bank row, in statement order)."""
     mismatch = mismatch or {}
     gateway: list[_Entry] = []
     for batch in batches:
@@ -252,8 +291,11 @@ def make_bank_rows(
             entry = _Entry(batch.settled_on, GATEWAY_NARRATION, ref, 0, amount)
         else:
             entry = _Entry(batch.settled_on, GATEWAY_DEBIT_NARRATION, ref, -amount, 0)
-        entry.settlement_id = batch.settlement_id
+        entry.settlement_ids = (batch.settlement_id,)
         gateway.append(entry)
+    if config.sweep_rate > 0:
+        sweep_rng = random.Random(f"sweeps-{config.seed}")
+        gateway = _make_sweeps(sweep_rng, gateway, config.sweep_rate, set(mismatch))
     gateway += [_Entry(o.day, GATEWAY_NARRATION, o.ref_no, 0, o.amount_paise) for o in orphans]
 
     credits = [e for e in gateway if e.credit > 0]
@@ -263,6 +305,7 @@ def make_bank_rows(
 
     rows: list[BankRow] = []
     batch_row: dict[str, BankRow] = {}
+    payouts: list[Payout] = []
     balance = config.opening_balance_paise
     for entry in entries:
         balance += entry.credit - entry.debit
@@ -276,9 +319,61 @@ def make_bank_rows(
             balance_paise=balance,
         )
         rows.append(row)
-        if entry.settlement_id:
-            batch_row[entry.settlement_id] = row
-    return rows, batch_row
+        for settlement_id in entry.settlement_ids:
+            batch_row[settlement_id] = row
+        if entry.narration in (GATEWAY_NARRATION, GATEWAY_DEBIT_NARRATION):
+            amount = entry.credit - entry.debit
+            payouts.append(Payout(entry.day, amount, entry.ref_no, entry.settlement_ids))
+    return rows, batch_row, payouts
+
+
+def _make_sweeps(
+    rng: random.Random, gateway: list[_Entry], rate: float, mismatched: set[str]
+) -> list[_Entry]:
+    """Replace some single-batch credits with sweeps: one no-UTR credit paying 2-4 batches.
+
+    Each sweep starts from a no-UTR credit and adds 1-3 more credits settled 0-2 days later,
+    with or without a UTR (the sweep pays them all at once, so their UTRs never reach the
+    bank). It is dated on its latest batch's day, so every batch it pays settled within
+    SWEEP_WINDOW_DAYS before the credit. Mismatched batches are never swept, so each anomaly
+    keeps one cause. The target is round(rate * no-UTR candidates); a start with no partner
+    left in its window is skipped, so the count can fall short on tiny datasets.
+    """
+    eligible = [e for e in gateway if e.credit > 0 and e.settlement_ids[0] not in mismatched]
+    starts = [e for e in eligible if e.ref_no == ""]
+    target = round(rate * len(starts))
+    order = starts[:]
+    rng.shuffle(order)
+    used: set[int] = set()  # id() of consumed entries
+    sweeps: list[_Entry] = []
+    window = timedelta(days=SWEEP_WINDOW_DAYS)
+    for start in order:
+        if len(sweeps) == target:
+            break
+        if id(start) in used:
+            continue
+        partners = [
+            e
+            for e in eligible
+            if e is not start and id(e) not in used and start.day <= e.day <= start.day + window
+        ]
+        if not partners:
+            continue
+        extra = rng.randint(1, SWEEP_MAX_BATCHES - 1)
+        members = [start, *rng.sample(partners, min(extra, len(partners)))]
+        members.sort(key=lambda e: (e.day, e.settlement_ids))
+        used.update(id(m) for m in members)
+        sweeps.append(
+            _Entry(
+                day=members[-1].day,
+                narration=GATEWAY_NARRATION,
+                ref_no="",
+                debit=0,
+                credit=sum(m.credit for m in members),
+                settlement_ids=tuple(m.settlement_ids[0] for m in members),
+            )
+        )
+    return [e for e in gateway if id(e) not in used] + sweeps
 
 
 def _noise_debits(rng: random.Random, start: date, credits: list[_Entry]) -> Iterable[_Entry]:

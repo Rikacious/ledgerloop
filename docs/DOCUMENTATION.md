@@ -68,6 +68,10 @@ Week 2:
 
 - Reconciliation runs (`POST /recon-runs`, `GET /recon-runs/{id}`, `GET /recon-runs/{id}/exceptions`): orders are matched to settlement lines and settlement batches to bank rows (by UTR, or by amount and date when the UTR is missing), and fees are checked against the contract. Every problem becomes an exception with a kind, a severity and the ₹ at stake ([§7.2](#72-matching-engine), [§7.5](#75-exceptions-workflow)).
 
+Week 3:
+
+- Generator: several payout cycles per day (`--cycles-per-day`) and multi-batch "sweep" credits without a UTR (`--sweep-rate`), with `payouts.csv` as the answer key for which batches each bank row pays ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
+
 ## 4. Architecture
 
 <!-- TODO (as components are built):
@@ -674,7 +678,10 @@ All data is **simulated**. The generator is seeded: the same arguments always pr
 uv run datagen --orders 100000 --days 30 --seed 42 --out data/bench-100k
 #   [--refund-rate 0.03] [--utr-missing-rate 0.10] [--malformed-rate 0.001]
 #   [--anomaly-rate TYPE=RATE ...] [--no-anomalies] [--start-date 2026-11-01]
+#   [--cycles-per-day 1] [--sweep-rate 0]
 ```
+
+The two Week 3 options are opt-in. With their defaults (1 cycle, no sweeps) the generator draws exactly the same random numbers as in Week 1, so earlier datasets and the committed fixtures reproduce byte for byte; a test compares fresh output with `services/recon-engine/tests/fixtures/small`. Sweeps use their own random stream (seeded `sweeps-<seed>`), so turning them on changes only the bank side: orders, settlement lines, batches and `ground_truth.csv` stay identical.
 
 **Pipeline:**
 ```
@@ -691,8 +698,9 @@ make_orders → make_settlement_lines → inject_line_anomalies → assign_batch
 | Contracted MDR | UPI 0, card 200 bps, netbanking 190 bps, wallet 180 bps; 18% GST on the fee ([§7.4](#74-fee-validation)) |
 | Settlement lag | UPI T+1, others T+2, in calendar days (no bank holidays) |
 | Refunds | `--refund-rate` of orders (default 3%): 40% full, 60% partial; 1 h – 5 days after the order. Refunds settle as negative lines the day after; the gateway keeps its fee. |
-| Batches | One per settlement day: `settlement_id` `setl_YYYYMMDD_01` and a 16-character UTR |
-| Bank | One row per batch equal to its net: a credit (`NEFT CR-DEMOPG PAYMENTS PVT LTD`), or a refund-recovery debit when the batch is net negative (only at the end of the window, after orders stop but refunds keep settling). The UTR is blank on `--utr-missing-rate` of these rows (default 10%; not an anomaly). Noise debits (rent on the 5th, payroll on the last day, vendors on ~30% of days) are sized relative to the average daily credit. Opening balance ₹5,00,000. |
+| Batches | `--cycles-per-day` per settlement day (default 1). The IST time of day of each transaction is split into equal slots, and slot *k* goes to `setl_YYYYMMDD_0k`; a slot with no lines produces no batch. Each batch has its own 16-character UTR. |
+| Bank | One row per batch equal to its net, except for sweeps (next row): a credit (`NEFT CR-DEMOPG PAYMENTS PVT LTD`), or a refund-recovery debit when the batch is net negative (only at the end of the window, after orders stop but refunds keep settling). The UTR is blank on `--utr-missing-rate` of these rows (default 10%; not an anomaly). Noise debits (rent on the 5th, payroll on the last day, vendors on ~30% of days) are sized relative to the average daily credit. Opening balance ₹5,00,000. |
+| Sweeps | `--sweep-rate` (default 0): round(rate × no-UTR candidate credits) of those credits become **sweeps**. A sweep starts from a no-UTR credit and adds 1–3 more positive batches settled 0–2 days later, with or without their own UTR, since the gateway pays them all in one credit. The sweep is one credit with **no UTR**, equal to the sum of the batch nets, dated on the latest batch's day. Mismatched batches are never swept, so each anomaly keeps a single cause. A start with no batch left in its window is skipped, so tiny datasets can fall short of the target. A sweep is not an anomaly: the matcher should explain it (Stage 4, §7.3). |
 
 **Anomaly catalogue.** A rate is the share of the type's eligible population, and the count is exact (`round(rate × population)`). Each entity gets **at most one** anomaly, so every exception maps to exactly one cause.
 
@@ -706,9 +714,21 @@ make_orders → make_settlement_lines → inject_line_anomalies → assign_batch
 | `batch_mismatch` | batches with positive net | 10% | bank credit ± up to 1% of the batch (≥ ₹1) | \|difference\| |
 | `orphan_bank_credit` | number of batches | 10% | extra gateway-style credit on a real batch day; unused UTR, or blank at the UTR-missing rate | credit amount |
 
-Batch-level rates are higher because there is only one batch per day: 30 days gives about 36 batches.
+Batch-level rates are higher because there are few batches: one per day by default, so 30 days gives about 36 batches.
 
 **`ground_truth.csv`** columns: `anomaly_id, anomaly_type, order_id, payment_id, txn_id, settlement_id, bank_ref, bank_date, delta_paise, detail`. `delta_paise` is always ≥ 0, and the direction is given in `detail`. Bank-level anomalies are identified by `bank_ref`, or by `bank_date` + amount when the UTR is blank.
+
+**`payouts.csv`** is the answer key for batch → bank grouping: `bank_date, amount_paise, bank_ref, settlement_ids`, one row per gateway bank row in statement order. `settlement_ids` is `;`-separated: one id for a single payout, 2–4 for a sweep, empty for an orphan credit. `amount_paise` is signed (a refund-recovery debit is negative) and includes any injected mismatch.
+
+Example (5,000 orders / 60 days, seed 11, `--cycles-per-day 3 --sweep-rate 0.2`):
+```
+bank_date,amount_paise,bank_ref,settlement_ids
+2026-11-02,1366100,DPGN261102400096,setl_20261102_01
+2026-11-02,1505000,,setl_20261102_02
+2026-11-02,3078100,DPGN261102387419,
+2026-11-08,7612989,,setl_20261106_01;setl_20261108_02
+```
+That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweeps.
 
 **Malformed rows** (`--malformed-rate`, default 0.1% per file) are *extra* corrupted copies of real rows, placed right after the original. Corrupting the real rows instead would change the reconciliation itself. Defects: `bad_date` (e.g. 31 Feb), `bad_amount` (letter O for zero), `missing_column`, `too_many_decimals`. Each is listed in **`malformed.csv`** (`file, line_no, defect`; line 1 is the header).
 
@@ -717,7 +737,9 @@ Batch-level rates are higher because there is only one batch per day: 30 days gi
 - for each anomaly type, every labelled case is really present and no unlabelled case exists;
 - exact counts, and at most one anomaly per entity;
 - malformed rows: exactly the lines listed are invalid;
-- byte-identical output for the same seed.
+- byte-identical output for the same seed, and with default options, byte-identical to the Week 1 fixtures;
+- payout cycles: each line is in the batch of its time-of-day slot; every non-zero batch appears in exactly one `payouts.csv` row whose amount is the sum of its batches (± the injected mismatch);
+- sweeps: 2–4 batches, no UTR, within 2 days, dated on the latest batch, never a mismatched batch; the count equals round(rate × candidates); orders, lines, batches and ground truth unchanged.
 
 ## 13. Results
 

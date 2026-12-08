@@ -59,6 +59,18 @@ def main(argv: list[str] | None = None) -> int:
         help="override one anomaly rate (repeatable). Defaults: "
         + ", ".join(f"{k}={v}" for k, v in DEFAULT_RATES.items()),
     )
+    parser.add_argument(
+        "--cycles-per-day",
+        type=_positive,
+        default=1,
+        help="settlement batches per day, split by transaction time of day (default 1)",
+    )
+    parser.add_argument(
+        "--sweep-rate",
+        type=_rate,
+        default=0.0,
+        help="share of no-UTR credits that become sweeps paying 2-4 batches (default 0)",
+    )
     parser.add_argument("--no-anomalies", action="store_true", help="set every anomaly rate to 0")
     parser.add_argument(
         "--malformed-rate",
@@ -80,14 +92,21 @@ def main(argv: list[str] | None = None) -> int:
         refund_rate=args.refund_rate,
         utr_missing_rate=args.utr_missing_rate,
         anomaly_rates=rates,
+        cycles_per_day=args.cycles_per_day,
+        sweep_rate=args.sweep_rate,
     )
-    dataset = generate(config)
+    try:
+        dataset = generate(config)
+    except ValueError as e:
+        parser.error(str(e))
     paths = write_dataset(dataset, args.out, malformed_rate=args.malformed_rate)
 
     print(f"orders:       {len(dataset.orders):>9,}")
     print(f"settlements:  {len(dataset.settlement_lines):>9,}")
     print(f"bank rows:    {len(dataset.bank_rows):>9,}")
     print(f"batches:      {len(dataset.batches):>9,}")
+    sweeps = sum(1 for p in dataset.payouts if len(p.settlement_ids) > 1)
+    print(f"sweeps:       {sweeps:>9,}")
     by_type = Counter(a.anomaly_type for a in dataset.ground_truth)
     print(f"anomalies:    {len(dataset.ground_truth):>9,}")
     for name in ANOMALY_TYPES:

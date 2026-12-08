@@ -131,12 +131,12 @@ def _hashes(directory: Path) -> dict[str, str]:
 
 
 def test_same_seed_gives_identical_files(tmp_path: Path) -> None:
-    # Default anomaly rates and malformed rows included: all five files must be reproducible.
+    # Default anomaly rates and malformed rows included: all six files must be reproducible.
     config = Config(n_orders=2_000, days=4, seed=99)
     write_dataset(generate(config), tmp_path / "a", malformed_rate=0.01)
     write_dataset(generate(config), tmp_path / "b", malformed_rate=0.01)
     hashes = _hashes(tmp_path / "a")
-    assert len(hashes) == 5
+    assert len(hashes) == 6
     assert hashes == _hashes(tmp_path / "b")
 
     other = Config(n_orders=2_000, days=4, seed=100)

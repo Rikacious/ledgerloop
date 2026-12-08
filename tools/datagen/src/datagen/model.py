@@ -67,3 +67,17 @@ class BankRow:
     debit_paise: int
     credit_paise: int
     balance_paise: int
+
+
+@dataclass(slots=True)
+class Payout:
+    """Answer key for one gateway bank row: which batches it pays (empty for an orphan).
+
+    A single payout pays one batch; a sweep pays several. amount_paise is signed: a refund
+    recovery debit is negative.
+    """
+
+    bank_date: date
+    amount_paise: int
+    bank_ref: str
+    settlement_ids: tuple[str, ...]

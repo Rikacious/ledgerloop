@@ -1,6 +1,6 @@
 """Write a Dataset as CSV files (formats in DOCUMENTATION.md section 7.1).
 
-Outputs: orders.csv, settlements.csv, bank.csv, ground_truth.csv, malformed.csv.
+Outputs: orders.csv, settlements.csv, bank.csv, ground_truth.csv, malformed.csv, payouts.csv.
 
 Malformed rows are *extra* corrupted copies of real rows, placed right after the original.
 Corrupting real rows instead would remove them from the data and distort reconciliation.
@@ -54,6 +54,10 @@ GROUND_TRUTH_HEADER = (
     "detail",
 )
 MALFORMED_HEADER = ("file", "line_no", "defect")
+# Answer key for batch -> bank grouping: one row per gateway bank row, in statement order.
+# settlement_ids is ";"-separated: one id for a single payout, 2-4 for a sweep, none for
+# an orphan credit. amount_paise is signed (a refund recovery debit is negative).
+PAYOUTS_HEADER = ("bank_date", "amount_paise", "bank_ref", "settlement_ids")
 
 DEFECTS = ("bad_date", "bad_amount", "missing_column", "too_many_decimals")
 # Column index of the date and amount fields that defects target, per file.
@@ -107,6 +111,14 @@ def write_dataset(dataset: Dataset, out_dir: Path, malformed_rate: float = 0.0) 
         ),
     )
     paths["malformed"] = _write(out_dir / "malformed.csv", MALFORMED_HEADER, malformed)
+    paths["payouts"] = _write(
+        out_dir / "payouts.csv",
+        PAYOUTS_HEADER,
+        (
+            (p.bank_date.isoformat(), str(p.amount_paise), p.bank_ref, ";".join(p.settlement_ids))
+            for p in dataset.payouts
+        ),
+    )
     return paths
 
 
