@@ -310,4 +310,15 @@ async fn payables_are_unique_per_bill_and_checked(pool: PgPool) {
         violated(gstin.unwrap_err()),
         "payables_supplier_gstin_check"
     );
+    let taxable = sqlx::query(
+        "INSERT INTO payables (supplier_gstin, supplier_name, invoice_no, invoice_date,
+                               financial_year, total_paise, taxable_paise, source_invoice_id)
+         VALUES ('27AAPFU0939F1ZV', 'S', 'INV-5', '2026-10-17', '2026-27', 100, 101, 1)",
+    )
+    .execute(&pool)
+    .await;
+    assert_eq!(
+        violated(taxable.unwrap_err()),
+        "payables_taxable_paise_check"
+    );
 }

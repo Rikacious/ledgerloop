@@ -219,6 +219,7 @@ def test_confirm_a_doubtful_field_then_approve_writes_the_outbox(h) -> None:
         "SELECT payload FROM extractor.outbox WHERE invoice_id = %s", (body["id"],)
     )
     assert payload["total_paise"] == r["totals"]["grand_total"]["paise"]
+    assert payload["taxable_paise"] == r["totals"]["taxable"]["paise"]
     assert payload["supplier_gstin"] == r["supplier"]["gstin"]
     assert payload["financial_year"] == r["financial_year"]
     events = h.sql(

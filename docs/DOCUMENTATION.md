@@ -289,7 +289,7 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 
 **Jobs** (migration `20261208120000_jobs.sql`, §7.6): `jobs (id, kind, payload jsonb, status queued|running|succeeded|failed, attempts, max_attempts, run_after, lease_expires_at, locked_by, last_error, result jsonb, created_at, updated_at)`, indexed on `(status, run_after)` for the claim query. `recon_runs.job_id` (nullable FK) links a run to the job that produced it; it is null for `POST /recon-runs`.
 
-**Payables** (migration `20261208180000_payables.sql`, §7.9): `payables (id, supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, source_invoice_id, received_at)`. `payables_bill_key` is UNIQUE on `(supplier_gstin, financial_year, invoice_no)`, the same bill key as the extractor's `invoices_bill_key`. CHECKs: the GSTIN format, `invoice_no` normalised (`^[A-Z0-9/-]{1,16}$`), FY shaped `YYYY-YY`, `total_paise ≥ 0`. The three key columns use the byte collation (decision 24). `source_invoice_id` is `extractor.invoices.id` with no foreign key: the two services do not share tables. Ids can have gaps: an `INSERT … ON CONFLICT DO NOTHING` that finds the bill already present still uses up an identity value.
+**Payables** (migration `20261208180000_payables.sql`, §7.9): `payables (id, supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, taxable_paise, source_invoice_id, received_at)`. `taxable_paise` (migration `20261209090000_payables_taxable.sql`) is the value before GST, which TDS is deducted on (§7.10). It is nullable, because payables sent before the extractor included it have none, and CHECKed `0 ≤ taxable ≤ total`. `payables_bill_key` is UNIQUE on `(supplier_gstin, financial_year, invoice_no)`, the same bill key as the extractor's `invoices_bill_key`. CHECKs: the GSTIN format, `invoice_no` normalised (`^[A-Z0-9/-]{1,16}$`), FY shaped `YYYY-YY`, `total_paise ≥ 0`. The three key columns use the byte collation (decision 24). `source_invoice_id` is `extractor.invoices.id` with no foreign key: the two services do not share tables. Ids can have gaps: an `INSERT … ON CONFLICT DO NOTHING` that finds the bill already present still uses up an identity value.
 
 **Run model (decision 13):** each reconciliation run is a snapshot. It recomputes everything from the imported rows and writes its matches and exceptions under its own `run_id`, so runs are reproducible and comparable. `exception_key` (kind + entity, e.g. `excess_fee:pay_…`) is stable across runs, so a status or note carries from one run to the next (§7.5). Deleting a run cascades to its batch matches and exceptions, but not to its order matches, which have no foreign keys (decision 23).
 
@@ -793,7 +793,7 @@ A `404` is retried because the compose check found it: before recon-engine had `
 
 **Delivery guarantee:** at least once, plus an idempotent receiver. A crash after recon-engine accepted but before the row was marked `sent` means a re-send after the lease. recon-engine answers `200` for an identical payload on the same bill key, so the payable is recorded once (tested with a mock recon-engine).
 
-**Payload:** `supplier_gstin`, `supplier_name`, `invoice_no`, `invoice_date`, `financial_year`, `total_paise` (the grand total) and `source_invoice_id`. The invoice number is sent normalised (case and spaces removed), the same form the duplicate key uses.
+**Payload:** `supplier_gstin`, `supplier_name`, `invoice_no`, `invoice_date`, `financial_year`, `total_paise` (the grand total), `taxable_paise` (the taxable total, added in week 5) and `source_invoice_id`. The invoice number is sent normalised (case and spaces removed), the same form the duplicate key uses.
 
 **The receiving end: recon-engine `POST /payables`** (`services/recon-engine/src/payables.rs`, `src/routes/payables.rs`).
 
@@ -803,12 +803,15 @@ A `404` is retried because the compose check found it: before recon-engine had `
    - `supplier_name` 1–200 characters after trimming;
    - `invoice_no` already normalised: 1–16 characters of `A-Z 0-9 - /`;
    - `financial_year` equals the FY of `invoice_date` (April–March);
-   - `total_paise ≥ 0`.
+   - `total_paise ≥ 0`;
+   - `taxable_paise`, if present, between 0 and `total_paise`.
+
+   `taxable_paise` is optional, so an outbox row queued by an older extractor still delivers. The receiver is tolerant of a field that was added later, which lets the two services deploy in either order. A payable without it can't be matched by the TDS rule (§7.10).
 
    The extractor checked all of this before approving, but this is recon-engine's boundary, and it should not trust its callers. The table's CHECKs stand behind both.
 3. **Insert or recognise a repeat**, in one statement: `INSERT … ON CONFLICT ON CONSTRAINT payables_bill_key DO NOTHING RETURNING …`.
    - A row comes back: `201` with the payable.
-   - Nothing comes back: the bill exists. It is read and compared with the request on `supplier_name`, `invoice_date`, `total_paise` and `source_invoice_id`. If they are all equal, this is the same delivery again: `200` with the stored payable, which keeps its original `received_at`. If any differ: `409` `{error, differing_fields, existing}`. The stored payable is **never overwritten**, and the extractor marks its outbox row `failed` for a person to look at.
+   - Nothing comes back: the bill exists. It is read and compared with the request on `supplier_name`, `invoice_date`, `total_paise`, `taxable_paise` and `source_invoice_id`. If they are all equal, this is the same delivery again: `200` with the stored payable, which keeps its original `received_at`. If any differ: `409` `{error, differing_fields, existing}`. The stored payable is **never overwritten**, and the extractor marks its outbox row `failed` for a person to look at.
 
    Two concurrent deliveries of the same bill are safe without a lock. The unique constraint lets exactly one insert win, and the other sees the winner (tested with 8 parallel requests: one `201`, seven `200`, one row).
 
@@ -830,7 +833,7 @@ A `404` is retried because the compose check found it: before recon-engine had `
 | extractor | PATCH | `/invoices/{id}` | Reviewer corrects or confirms fields; re-validated | JSON `{reviewer, fields: {name: value}, lines?}` | `200` invoice; `409` approved/rejected; `422` unknown field |
 | extractor | POST | `/invoices/{id}/approve` | Approve; writes the outbox row in the same transaction | JSON `{reviewer}` | `200`; `409` with the open reasons if anything is in doubt |
 | extractor | POST | `/invoices/{id}/reject` | Reject; releases the bill key | JSON `{reviewer, reason}` | `200`; `409` if not open |
-| recon | POST | `/payables` | Receive an approved purchase invoice (from the extractor's outbox); idempotent on (supplier GSTIN, FY, invoice number) | JSON `{supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, source_invoice_id}` | `201` payable; `200` same payable again; `409` `{error, differing_fields, existing}`; `422` invalid, with every problem |
+| recon | POST | `/payables` | Receive an approved purchase invoice (from the extractor's outbox); idempotent on (supplier GSTIN, FY, invoice number) | JSON `{supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, taxable_paise?, source_invoice_id}` | `201` payable; `200` same payable again; `409` `{error, differing_fields, existing}`; `422` invalid, with every problem |
 | recon | GET | `/payables` | List payables in id order | `?supplier_gstin=`, `?after_id=`, `?limit=` (default 100, max 1,000) | `200` `{payables, next_after_id}` |
 | recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
 | recon | GET | `/imports/{id}` | Import counts and rejected rows | `?limit=N` row errors (default 100, max 10,000) | `200` import summary, `404` |

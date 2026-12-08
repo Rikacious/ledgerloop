@@ -23,6 +23,10 @@ pub struct NewPayable {
     pub invoice_date: NaiveDate,
     pub financial_year: String,
     pub total_paise: i64,
+    /// The taxable value (before GST). Optional, so a payable queued by an older extractor
+    /// still delivers; without it the TDS rule can't match the payable (§7.10).
+    #[serde(default)]
+    pub taxable_paise: Option<i64>,
     pub source_invoice_id: i64,
 }
 
@@ -35,6 +39,7 @@ pub struct Payable {
     pub invoice_date: NaiveDate,
     pub financial_year: String,
     pub total_paise: i64,
+    pub taxable_paise: Option<i64>,
     pub source_invoice_id: i64,
     pub received_at: DateTime<Utc>,
 }
@@ -121,6 +126,12 @@ pub fn validate(p: &NewPayable) -> Result<(), Vec<String>> {
     if p.total_paise < 0 {
         problems.push("total_paise must be >= 0".into());
     }
+    if let Some(t) = p.taxable_paise
+        && p.total_paise >= 0 // a bad total is already reported
+        && !(0..=p.total_paise).contains(&t)
+    {
+        problems.push("taxable_paise must be between 0 and total_paise".into());
+    }
     if problems.is_empty() {
         Ok(())
     } else {
@@ -139,6 +150,9 @@ fn differences(existing: &Payable, new: &NewPayable) -> Vec<&'static str> {
     if existing.total_paise != new.total_paise {
         d.push("total_paise");
     }
+    if existing.taxable_paise != new.taxable_paise {
+        d.push("taxable_paise");
+    }
     if existing.source_invoice_id != new.source_invoice_id {
         d.push("source_invoice_id");
     }
@@ -150,11 +164,11 @@ fn differences(existing: &Payable, new: &NewPayable) -> Vec<&'static str> {
 pub async fn receive(pool: &PgPool, p: &NewPayable) -> Result<Received, sqlx::Error> {
     let inserted: Option<Payable> = sqlx::query_as(concat!(
         "INSERT INTO payables (supplier_gstin, supplier_name, invoice_no, invoice_date, ",
-        "financial_year, total_paise, source_invoice_id) ",
-        "VALUES ($1, $2, $3, $4, $5, $6, $7) ",
+        "financial_year, total_paise, taxable_paise, source_invoice_id) ",
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ",
         "ON CONFLICT ON CONSTRAINT payables_bill_key DO NOTHING ",
         "RETURNING id, supplier_gstin, supplier_name, invoice_no, invoice_date, ",
-        "financial_year, total_paise, source_invoice_id, received_at"
+        "financial_year, total_paise, taxable_paise, source_invoice_id, received_at"
     ))
     .bind(&p.supplier_gstin)
     .bind(p.supplier_name.trim())
@@ -162,6 +176,7 @@ pub async fn receive(pool: &PgPool, p: &NewPayable) -> Result<Received, sqlx::Er
     .bind(p.invoice_date)
     .bind(&p.financial_year)
     .bind(p.total_paise)
+    .bind(p.taxable_paise)
     .bind(p.source_invoice_id)
     .fetch_optional(pool)
     .await?;
@@ -170,7 +185,7 @@ pub async fn receive(pool: &PgPool, p: &NewPayable) -> Result<Received, sqlx::Er
     }
     let existing: Payable = sqlx::query_as(concat!(
         "SELECT id, supplier_gstin, supplier_name, invoice_no, invoice_date, ",
-        "financial_year, total_paise, source_invoice_id, received_at FROM payables ",
+        "financial_year, total_paise, taxable_paise, source_invoice_id, received_at FROM payables ",
         "WHERE supplier_gstin = $1 AND financial_year = $2 AND invoice_no = $3"
     ))
     .bind(&p.supplier_gstin)
@@ -201,7 +216,7 @@ pub async fn list(
 ) -> Result<PayablePage, sqlx::Error> {
     let payables: Vec<Payable> = sqlx::query_as(concat!(
         "SELECT id, supplier_gstin, supplier_name, invoice_no, invoice_date, ",
-        "financial_year, total_paise, source_invoice_id, received_at FROM payables ",
+        "financial_year, total_paise, taxable_paise, source_invoice_id, received_at FROM payables ",
         "WHERE id > $1 AND ($2::text IS NULL OR supplier_gstin = $2) ",
         "ORDER BY id LIMIT $3"
     ))
@@ -233,6 +248,7 @@ mod tests {
             invoice_date: NaiveDate::from_ymd_opt(2026, 10, 17).unwrap(),
             financial_year: "2026-27".into(),
             total_paise: 12_372_100,
+            taxable_paise: Some(10_484_830),
             source_invoice_id: 7,
         }
     }
@@ -280,5 +296,15 @@ mod tests {
             ..valid()
         };
         assert_eq!(validate(&long).unwrap_err().len(), 1);
+        let over = NewPayable {
+            taxable_paise: Some(12_372_101),
+            ..valid()
+        };
+        assert_eq!(validate(&over).unwrap_err().len(), 1);
+        let unknown = NewPayable {
+            taxable_paise: None,
+            ..valid()
+        };
+        assert!(validate(&unknown).is_ok());
     }
 }

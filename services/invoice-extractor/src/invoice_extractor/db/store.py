@@ -201,6 +201,7 @@ def payable_payload(invoice_id: int, x: InvoiceExtraction, inv: GstInvoice) -> d
         "invoice_date": inv.invoice_date.isoformat(),
         "financial_year": fy,
         "total_paise": inv.grand_total_paise,
+        "taxable_paise": inv.taxable_total_paise,
         "source_invoice_id": invoice_id,
     }
 

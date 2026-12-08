@@ -16,6 +16,7 @@ fn payable(invoice_no: &str) -> Value {
         "invoice_date": "2026-10-17",
         "financial_year": "2026-27",
         "total_paise": 12_372_100,
+        "taxable_paise": 10_484_830,
         "source_invoice_id": 7
     })
 }
@@ -167,4 +168,24 @@ async fn concurrent_deliveries_store_one_payable(pool: PgPool) {
     );
     assert!(statuses.iter().all(|s| s.is_success()), "{statuses:?}");
     assert_eq!(count(&pool).await, 1);
+}
+
+/// Outbox rows queued before the extractor sent `taxable_paise` must still deliver.
+#[sqlx::test]
+async fn taxable_paise_is_optional_but_checked(pool: PgPool) {
+    let mut legacy = payable("INV-OLD");
+    legacy.as_object_mut().unwrap().remove("taxable_paise");
+    let (status, body) = post(&pool, &legacy).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["taxable_paise"].is_null());
+    // The same bill now with a taxable value is different content: a conflict.
+    let (status, body) = post(&pool, &payable("INV-OLD")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["differing_fields"], json!(["taxable_paise"]));
+
+    let mut over = payable("INV-2");
+    over["taxable_paise"] = json!(12_372_101);
+    let (status, body) = post(&pool, &over).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("taxable_paise"));
 }
