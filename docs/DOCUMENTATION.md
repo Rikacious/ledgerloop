@@ -1302,6 +1302,54 @@ Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed 
 - all 5 layouts occur, two-page invoices are never scanned, and the printed text parses back to the recorded paise;
 - byte-identical files for the same seed; different files for a different seed.
 
+### 12.3 Synthetic payables and supplier payments (`datagen-payments`)
+
+The test set for payable matching (§7.10). It writes approved payables and a bank statement that pays them, each payable with one planned outcome.
+
+```sh
+uv run datagen-payments --count 1000 --per-anomaly 20 --seed 7 --out data/payments
+```
+
+Invoices are drawn with the invoice generator's own code (§12.2: the same 12 suppliers, line items and tax rule), but no PDFs are rendered. The statement belongs to a second account, `ACC-PAY-01`, so every existing dataset stays byte-identical. It has debits only; the opening balance covers them all, plus ₹1 crore.
+
+| Outcome | What the statement shows | The matcher should |
+|---|---|---|
+| `reference` | one debit; narration `NEFT DR-<NAME>-<invoice no>`; the exact total | match it, method `reference` |
+| `amount` | one debit; narration `NEFT DR-<NAME>`; the exact total | match it, method `amount` |
+| `tds` | one debit, name only, of total − TDS. TDS = taxable × rate (0.1%, 1%, 2% or 10%), rounded to the nearest rupee, half up; at least ₹2 | match it, method `tds` |
+| `combined` | one debit, name only, paying 2–4 invoices of one supplier dated within 30 days of each other, 1–10 days after the latest | match all of them to it, method `combined` |
+| `not_due` | nothing: the payment would fall after the statement ends | leave it unmatched, with no flag |
+| `short` (anomaly) | a reference debit for ₹1 to 10% less than the total, not explained by any TDS rate | match it by reference, and raise `payment_mismatch` with the shortfall |
+| `duplicate` (anomaly) | two reference debits for the full total, 1–7 days apart | match the first, and raise `duplicate_payment` for the second |
+| `overdue` (anomaly) | nothing, and the invoice is at least 45 days old on the last statement day | raise `overdue_payable` for the total |
+
+There are also two kinds of debit that pay no invoice:
+- `unexplained_debit` anomalies: a debit naming a known supplier, for an amount that pays none of its invoices;
+- noise debits: rent on the 5th, GST challans on the 20th, salary at month end and SMS charges. They name no supplier and must raise nothing. A charge on the last day fixes the run's default `as_of` to the end of the statement.
+
+**The answer key is unambiguous by construction:**
+- An invoice is redrawn if any of its payable amounts is within ₹1 of a payable amount of another invoice from the same supplier. The payable amounts are the total, and the total net of TDS at each rate.
+- A combined payment whose sum could be read as one invoice of that supplier is paid one invoice at a time instead.
+- Unexplained amounts are kept more than ₹1 away from every payable amount of their supplier.
+
+The known gap: a combined payment's members are not checked against *other* subsets of the supplier's unpaid invoices. If another subset happens to sum to the same debit, the matcher reports the debit as ambiguous, and the eval counts it as a miss.
+
+**Files:**
+- `payables.jsonl`: one `POST /payables` body per line, `taxable_paise` included.
+- `bank_payments.csv`: the bank format of §7.1.
+- `payments_truth.csv`, with columns `record` (`payable` or `debit`), the bill key (`supplier_gstin`, `financial_year`, `invoice_no`), `outcome`, the expected `method`, `bank_refs` (`;`-separated: the paying debit; for a duplicate, the first one), `bank_date`, `exception`, `delta_paise` and `tds_rate_bp`. The anomalous debits have their own rows: the second debit of a duplicate, and each unexplained debit.
+
+Default run (seed 7, 1,000 payables, 2026-10-01 to 2026-12-29): reference 282, amount 183, tds 153, combined 106, not_due 216, and 20 each of short, duplicate and overdue. There are also 20 unexplained debits and 11 noise debits.
+
+**Tests** (`tools/datagen/tests/test_payments.py`, 3 seeds):
+- exact counts per outcome;
+- every debit falls inside the 120-day window and before `as_of`, and names its supplier;
+- each outcome's amount rule holds: the TDS rounding, the combined sums, and short payments that no TDS rate explains;
+- no supplier has two payable amounts within ₹1 of each other;
+- noise debits name no supplier;
+- the files agree with the dataset;
+- the same seed gives identical bytes.
+
 ## 13. Results
 
 <!-- MEASURED NUMBERS ONLY. Label simulated datasets as simulated. -->
