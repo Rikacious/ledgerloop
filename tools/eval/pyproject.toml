@@ -7,6 +7,7 @@ dependencies = []
 
 [project.scripts]
 recon-eval = "recon_eval.cli:main"
+payables-eval = "recon_eval.payables:main"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

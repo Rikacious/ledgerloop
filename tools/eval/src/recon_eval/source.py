@@ -44,6 +44,23 @@ def fetch_batch_matches(api: str, run_id: int) -> list[dict]:
         after = page["next_after"]
 
 
+def fetch_payable_matches(api: str, run_id: int) -> list[dict]:
+    """Every payable -> debit match of a run (GET /matches?type=payable), following
+    `next_after`. A combined payment appears once per payable."""
+    base = f"{api.rstrip('/')}/matches"
+    matches: list[dict] = []
+    after = ""
+    while True:
+        params = {"run_id": run_id, "type": "payable", "limit": PAGE_SIZE}
+        if after:
+            params["after"] = after
+        page = _get_json(f"{base}?{urllib.parse.urlencode(params)}")
+        matches.extend(page["matches"])
+        if page.get("next_after") is None:
+            return matches
+        after = page["next_after"]
+
+
 def fetch_daily(api: str, run_id: int) -> dict:
     """GET /reports/daily for a run: per-day matched and eligible counts, ₹ at risk."""
     query = urllib.parse.urlencode({"run_id": run_id})
