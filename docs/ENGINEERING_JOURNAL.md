@@ -23,11 +23,13 @@
 | [J-003](#j-003-sqlx-09-refused-sql-built-with-format) | 2026-12-07 | 1 | ingestion | sqlx 0.9 rejected `format!`-built SQL (`SqlSafeStr`); switched to a `concat!` macro | resolved | < 15 min |
 | [J-004](#j-004-server-import-time-was-longer-than-curls-end-to-end-time) | 2026-12-07 | 1 | ingestion | Benchmark: server `elapsed_ms` 1–2% longer than curl's end-to-end time; clock mismatch suspected | open (cause unconfirmed) | < 15 min |
 | [J-005](#j-005-powershell-broke-git-commit-messages-twice) | 2026-12-07 | 0–1 | infra | PowerShell 5.1 split a quoted commit message and wrote a BOM into a commit subject | resolved | < 15 min |
-| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | open (deferred to week 3) | > 1 h |
+| [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower) | 2026-12-07 | 2 | matcher | 100k run spent ~95% of its time writing matches; FK checks make the insert ~30× slower | resolved (week 3, decision 23) | > 1 h |
 | [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | > 1 h |
 | [J-008](#j-008-recon-eval-crashed-printing--on-windows) | 2026-12-07 | 2 | eval | `recon-eval` crashed printing "₹" on a Windows console (cp1252) | resolved | ~15–30 min |
-| [J-009](#j-009-copy-made-imports-only-2-5-faster-the-time-was-in-an-fk-check-and-a-collation-aware-index) | 2026-12-08 | 3 | ingestion | COPY instead of UNNEST saved only 2–5%: ~95% of import time is an FK trigger and a collation-aware unique index | open (decision at the week 3 checkpoint) | _to confirm_ |
+| [J-009](#j-009-copy-made-imports-only-2-5-faster-the-time-was-in-an-fk-check-and-a-collation-aware-index) | 2026-12-08 | 3 | ingestion | COPY instead of UNNEST saved only 2–5%: ~95% of import time is an FK trigger and a collation-aware unique index | resolved (decisions 24–25; see J-011) | _to confirm_ |
 | [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass) | 2026-12-08 | 3 | matcher | Sweep-heavy eval: 2 of 18 batch mismatches reported as missing payout + orphan; a sweep member made pass C ambiguous | resolved | _to confirm_ |
+| [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost) | 2026-12-08 | 3 | ingestion | `COLLATE "C"` gave no end-to-end gain; `ON CONFLICT`'s per-row speculative insertion and the FK triggers were the cost | resolved (decision 25) | _to confirm_ |
+| [J-012](#j-012-a-dropped-foreign-key-also-dropped-the-cascade-the-bench-reset-relied-on) | 2026-12-08 | 3 | matcher | After dropping the FKs, the benchmark's `TRUNCATE … CASCADE` left old match rows; the next run 1 hit a duplicate key | resolved | _to confirm_ |
 
 ## Session log
 
@@ -373,8 +375,14 @@ Each FK check is a trigger that looks up the referenced row with `SELECT … FOR
 **Resolution**
 **Deferred by the developer's choice (2026-12-07):** keep the FKs for now; week 3's profiling and 1M-order benchmark decide between dropping the FKs and not storing per-order matches. Recorded as DOCUMENTATION §14 decision 17; measured numbers are in §13.
 
+**Week 3 (2026-12-08): FKs dropped on `order_settlement_matches`** (decision 23; migrations `20261208160000_checkpoint.sql` and `20261208170000_order_matches_run_fk.sql`). The 1M benchmark made the cost concrete: 89.4 s of a 96.2 s run was the write. It went in two steps:
+1. Drop the FKs to orders and settlement lines: 36.2 s (write 30.1 s).
+2. `EXPLAIN ANALYZE` then showed the remaining run-id FK at 27.0 s of the 30.7 s insert (995,151 rows; 3.2 s without it), so it went too.
+
+The FKs on `batch_bank_matches` and `exceptions` stay (hundreds to thousands of rows per run).
+
 **Verification**
-_To do after the fix:_ re-run the 3 timed 100k runs and compare `write_ms`.
+1M-order run (§13): **96.2 s → 11.9 s** median of 3 (11.1 / 11.9 / 13.1 s); write 89.4 s → 5.2–5.9 s; accuracy unchanged (17,109 / 17,109). Schema test `order_matches_have_no_foreign_keys`. The first run after the change exposed a side effect, recorded as J-012.
 
 **Lesson / interview takeaway**
 Measure before guessing: the "expensive" matcher took 0.1 s; the cost was in writing the results, and specifically in referential-integrity checks. Correctness features have a price that only shows up at volume, so make the trade-off on purpose.
@@ -496,10 +504,10 @@ Two per-row costs, both inside Postgres and both independent of how the rows arr
 | Keep both | Database-enforced integrity, locale-aware text everywhere | ~6 s per 100k rows: about 60 s per 1M-order file if it scales linearly (not measured) |
 
 **Resolution**
-_Open._ COPY stays (decision 21, all import tests pass on it), and the parse/write split is now logged on every import. The FK and collation choices go to the developer at the week 3 checkpoint, with the 1M numbers.
+COPY stays (decision 21, all import tests pass on it), and the parse/write split is now logged on every import. At the week 3 checkpoint the developer chose `COLLATE "C"` on the id columns (decision 24) and to keep the `import_id` FK.
 
 **Verification**
-_To do after the decision:_ re-run `scripts/bench_import.sh` (3 runs, 100k), then 1M.
+`COLLATE "C"` made no measurable end-to-end difference: 100k orders 5.73–5.94 s against 5.72 s, and 1M orders 66.7 s against 67.8 s. The diagnosis above was incomplete; J-011 has the follow-up that found the real cost and the fix (decision 25).
 
 **Lesson / interview takeaway**
 Profile before optimising. The change that "obviously" mattered (the wire protocol: COPY vs parameter arrays) moved the numbers by 2–5%. The real costs were per-row work inside the database: an FK trigger and locale-aware string comparison in a unique index. Building the table up one index and constraint at a time found that second cost in four queries.
@@ -558,6 +566,105 @@ Moved the `match_many_to_one` call between pass B and pass C in `match_batches` 
 
 **AI assistance**
 Claude Code found the two competing candidates from the CSVs and proposed the three options. The developer chose to reorder the passes.
+
+### J-011: COLLATE "C" changed nothing end to end; ON CONFLICT was the real cost
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 3
+- **Component:** ingestion (`importer.rs`), schema
+- **Severity:** major (performance)
+- **Time spent:** _to confirm with the developer_
+
+**Context**
+The week 3 checkpoint applied J-009's preferred fix: `COLLATE "C"` on the natural-key columns (decision 24), with the `import_id` FK kept. J-009 had measured the unique index at 3,184 ms with `en_US.utf8` against 637 ms with `"C"` per 100k rows, so a gain of about 2.5 s was expected.
+
+**Problem**
+None appeared. `scripts/bench_import.sh` at 100k gave orders 5.79 / 5.73 / 5.94 s, against 5.72 s before. The 1M import took 66,743 ms server-side (`elapsed_ms`), against 67,821 ms before. sqlx's slow-statement log showed the settlements `INSERT … SELECT` at `elapsed=71.058712348s` of a 74.7 s write, so the time was in that one statement.
+
+**Investigation**
+1. **The importer's exact statement**, by `EXPLAIN (ANALYZE, BUFFERS)`, 100k orders from a temp staging table into an emptied `orders` (rolled back): insert node 3,582 ms, FK trigger 361 ms, `Buffers: shared hit=903453` (about 9 page hits per row).
+2. **One clause at a time**, same data, 2 runs each:
+
+   | Variant | Execution time |
+   |---|---|
+   | `ORDER BY ord` + `ON CONFLICT (order_id) DO NOTHING` (the importer) | 3,800 / 3,675 ms |
+   | `ON CONFLICT` only | 3,846 / 3,508 ms |
+   | `ORDER BY ord` only | 1,093 / 973 ms |
+   | neither | 857 / 838 ms |
+
+   `ON CONFLICT` alone added ~2.7 s per 100k rows. With `ON CONFLICT`, Postgres inserts each row speculatively: it checks the arbiter index, inserts the heap tuple with a speculative token, inserts the index entry, then confirms the tuple. That is extra work and an extra lock per row.
+3. **Dead end: the staging column's collation.** The staging `order_id` used the default collation while the index used `"C"`. A staging column declared `COLLATE "C"` gave 3,734 / 3,704 ms, so collation was not the cause.
+4. **The alternative**, an anti-join (`SELECT DISTINCT ON (order_id) … WHERE NOT EXISTS (…) ORDER BY ord`): 1,222 / 1,139 ms on an empty table. When all 100k rows already exist (a re-import of an overlapping file), it took 245 ms against `ON CONFLICT`'s 2,690 ms.
+5. **At 1M orders** (FK still on): `ON CONFLICT` 59,260 ms (FK trigger 29,257 ms); anti-join 32,578 ms (FK trigger 25,779 ms).
+6. **Dead end: buffer cache.** The 1M table (180 MB) is bigger than `shared_buffers` (128 MB). With `shared_buffers=1GB` (temporary compose override): `ON CONFLICT` 56,341 ms (FK 27,355 ms) and anti-join 32,021 ms. No real change.
+7. **The FK trigger's cost per row:** 2.9 s at 100k, 7.2 s at 250k, 14.3 s at 500k, 25.8–29.3 s at 1M. That is linear, about 26–29 µs per row, as J-009 found.
+   - **Unexplained:** in the first 8 runs of this investigation (steps 1–3), the trigger took only 350–410 ms per 100k. Later the same queries on freshly imported 100k data gave 2.7–3.1 s, with both 128 MB and 1 GB `shared_buffers`, and with a fresh `imports` row.
+   - The 0.36 s readings never came back, and the cause wasn't found. Only the reproducible numbers are used.
+
+**Root cause**
+At this scale the import's cost is per-row work that is independent of the collation:
+- the speculative insertion behind `ON CONFLICT DO NOTHING`: ~2.5–3 s per 100k rows, ~25–30 s per 1M;
+- the `import_id` FK trigger: ~26–29 µs per row.
+
+J-009's build-up measured plain `INSERT`s, so it saw the collation cost but not the `ON CONFLICT` cost.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Anti-join (`DISTINCT ON` + `NOT EXISTS`) under a per-kind `pg_advisory_xact_lock` | Measured −45% on the 1M imports; much cheaper on overlapping re-imports; same counts and first-occurrence-wins | Imports of one kind run one at a time; correctness now depends on the lock, so it needs a concurrency test |
+| Keep `ON CONFLICT` | Race-free under any concurrency, no lock | ~3 s per 100k rows |
+| Also drop the `import_id` FK | A further ~26 s per 1M rows | Loses a database-enforced guarantee; declined by the developer |
+
+**Resolution**
+Decision 25: `importer.rs` takes `pg_advisory_xact_lock(<namespace>, <kind>)` after claiming the file and deduplicates with the anti-join; `ImportKind::lock_key` gives the kind number. `COLLATE "C"` stays for correctness (decision 24). The `import_id` FK stays.
+
+**Verification**
+- New test `concurrent_overlapping_imports_both_succeed` (two overlapping order files uploaded at the same time). With the lock replaced by a no-op it failed 3 of 5 runs (duplicate key); with the lock it passed 5 of 5. All 96 Rust tests pass, including the week 1 idempotency and overlap tests, unchanged.
+- 100k, `bench_import.sh`, 3 runs: orders 5.72 → **3.29 s** median, settlements 6.56 → **4.15 s**.
+- 1M, server `elapsed_ms`: orders 66.7 → **39.0 s**, settlements 76.3 → **42.1 s** (before any week 3 schema change: 67.8 / 77.9 s).
+
+**Lesson / interview takeaway**
+Measure the statement you actually run, not a simplified version of it. J-009 took the table apart index by index with plain `INSERT`s and found a real cost (collation). But the importer's `ON CONFLICT` hid a bigger one, and the fix based on J-009 alone moved nothing. Also: when a number won't reproduce (the 0.36 s trigger), say so instead of building on it.
+
+**AI assistance**
+Claude Code ran the clause-by-clause comparison, the buffer-cache test and the size sweep. It proposed the anti-join plus lock. The developer chose it and kept the `import_id` FK.
+
+### J-012: A dropped foreign key also dropped the cascade the bench reset relied on
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 3
+- **Component:** matcher (run storage), scripts
+- **Severity:** minor (test tooling; production never deletes runs)
+- **Time spent:** _to confirm with the developer_
+
+**Context**
+First 1M benchmark after decision 23 removed every FK from `order_settlement_matches`. The benchmark resets the database with `TRUNCATE imports, …, recon_runs, jobs, … RESTART IDENTITY CASCADE`.
+
+**Problem**
+The job's first attempt failed:
+```
+job attempt failed; will retry job_id=1 attempt=1 error=database error: error returned from database:
+duplicate key value violates unique constraint "order_settlement_matches_run_order_key"
+```
+Attempt 2 succeeded as run 2. That attempt's peak memory (1,304,416 kB) was the high-water mark of a process that had already done one whole attempt, so it was discarded.
+
+**Investigation**
+`TRUNCATE … CASCADE` follows foreign keys. With them gone, `order_settlement_matches` was no longer truncated. `RESTART IDENTITY` reset `recon_runs` to id 1, and the new run 1 collided with the old run 1's rows.
+
+**Root cause**
+Dropping an FK removes the cascade as well as the check. Any code that relied on the cascade has to delete the rows itself.
+
+**Resolution**
+- `scripts/bench_import.sh` and the benchmark scripts now name `order_settlement_matches` in their `TRUNCATE`.
+- DOCUMENTATION §6 and §16 say that resets must name the table.
+- The app never deletes runs, and run ids are never reused outside a reset, so no production path is affected.
+
+**Verification**
+Three clean 1M runs afterwards, each `attempts: 1` (11.1 / 11.9 / 13.1 s).
+
+**Lesson / interview takeaway**
+"Integrity by construction" has to cover every writer and every deleter, test scripts included. The job queue's retry also turned a crash into a slower success, which is what it is for, but it hid the cause behind a successful job. Read the attempt count, not just the final status.
 
 ## Week reviews
 

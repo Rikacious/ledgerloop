@@ -26,7 +26,9 @@ psql() {
 
 echo "file,run,seconds,rows_total"
 for run in $(seq 1 "$RUNS"); do
-  psql "TRUNCATE imports, orders, settlement_lines, bank_transactions RESTART IDENTITY CASCADE"
+  # order_settlement_matches is listed by name: it has no foreign keys (decision 23), so
+  # CASCADE from the tables it points to no longer reaches it.
+  psql "TRUNCATE imports, orders, settlement_lines, bank_transactions, order_settlement_matches RESTART IDENTITY CASCADE"
   for kind in orders settlements bank; do
     extra=()
     if [ "$kind" = bank ]; then extra=(-F account_ref=ACC-0001); fi

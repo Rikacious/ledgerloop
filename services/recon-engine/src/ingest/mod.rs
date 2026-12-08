@@ -33,6 +33,15 @@ impl ImportKind {
             Self::Bank => "bank",
         }
     }
+
+    /// Second key of the per-kind import advisory lock (`importer.rs`, decision 25).
+    pub fn lock_key(self) -> i32 {
+        match self {
+            Self::Orders => 1,
+            Self::Settlements => 2,
+            Self::Bank => 3,
+        }
+    }
 }
 
 impl fmt::Display for ImportKind {

@@ -238,3 +238,41 @@ async fn refunds_cannot_exceed_the_order(pool: PgPool) {
     .unwrap_err();
     assert_eq!(violated(err), "orders_refund_within_amount");
 }
+
+/// Decision 23: the per-order match rows (about one per order) carry no foreign keys; their
+/// references to the run, orders and settlement lines hold by construction (J-006).
+#[sqlx::test]
+async fn order_matches_have_no_foreign_keys(pool: PgPool) {
+    let fks: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint
+         WHERE conrelid = 'order_settlement_matches'::regclass AND contype = 'f'
+         ORDER BY conname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(fks.is_empty(), "{fks:?}");
+}
+
+/// Decision 24: machine identifiers compare as bytes, not with the locale-aware database
+/// collation, which made their unique indexes ~5x slower to insert into (J-009).
+#[sqlx::test]
+async fn natural_keys_use_the_byte_collation(pool: PgPool) {
+    let columns: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, collation_name::text
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND (table_name, column_name) IN (('orders', 'order_id'),
+                ('settlement_lines', 'txn_id'), ('bank_transactions', 'account_ref'),
+                ('exceptions', 'exception_key'), ('exception_states', 'exception_key'),
+                ('exception_events', 'exception_key'))
+         ORDER BY 1, 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(columns.len(), 6);
+    for (table, column, collation) in columns {
+        assert_eq!(collation.as_deref(), Some("C"), "{table}.{column}");
+    }
+}

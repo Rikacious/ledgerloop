@@ -196,9 +196,9 @@ erDiagram
         int exceptions_total
     }
     order_settlement_matches {
-        bigint run_id FK
-        bigint order_id FK
-        bigint settlement_line_id FK
+        bigint run_id "no FK (decision 23)"
+        bigint order_id "no FK"
+        bigint settlement_line_id "no FK"
         text method
     }
     batch_bank_matches {
@@ -221,6 +221,14 @@ erDiagram
 ```
 
 Orders and settlement lines are linked by `payment_id` logically, not by a foreign key. A settlement can arrive before its order export, or belong to no order at all, and that's exactly what reconciliation has to report, so the schema must allow it.
+
+**`order_settlement_matches` has no foreign keys** (since week 3, decision 23). It holds about one row per order per run, and each FK ran a trigger per inserted row: at 1M orders the run-id FK alone took 27.0 s of a 30.7 s insert (J-006, J-011).
+- The references hold by construction: the matcher writes the rows in one transaction from ids it has just read, and the run row exists before any result is written.
+- Input rows and runs are never deleted.
+- **Cost:** `TRUNCATE … CASCADE` and `ON DELETE CASCADE` no longer reach the table. A reset must name it explicitly, as `scripts/bench_import.sh` does; forgetting this left stale rows behind once (J-012).
+- `batch_bank_matches` and `exceptions` keep their FKs, with only hundreds to thousands of rows per run.
+
+**Machine identifiers use `COLLATE "C"`** (decision 24): `orders.order_id`, `settlement_lines.txn_id`, `bank_transactions.account_ref` and `exception_key` in all three exception tables. They compare as bytes, which is the right meaning for ids and the order Rust sorts them in, so keyset paging and in-memory sorting agree.
 
 **Idempotency constraints**
 
@@ -321,10 +329,13 @@ SHA-256(file) → already imported? → return the original import (duplicate_fi
              → BEGIN
                  INSERT INTO imports … ON CONFLICT (kind, file_sha256) DO NOTHING RETURNING id
                    (no id → a concurrent upload of the same file won: roll back, return that import)
+                 SELECT pg_advisory_xact_lock(<imports>, <kind>)   -- one import per kind at a time
                  CREATE TEMP TABLE stage_<kind> (ord identity, <columns>) ON COMMIT DROP
                  COPY stage_<kind> (<columns>) FROM STDIN          -- text format, 1 MiB messages
-                 INSERT INTO <table> SELECT … FROM stage_<kind> ORDER BY ord
-                   ON CONFLICT (<natural key>) DO NOTHING; rows_affected = inserted
+                 INSERT INTO <table> SELECT …
+                   FROM (SELECT DISTINCT ON (<key>) * FROM stage_<kind> ORDER BY <key>, ord) s
+                   WHERE NOT EXISTS (SELECT 1 FROM <table> WHERE <key> = s.<key>)
+                   ORDER BY ord;                                   rows_affected = inserted
                  INSERT the row errors (UNNEST batches of 5,000)
                  UPDATE imports SET counts, elapsed_ms
                COMMIT
@@ -332,8 +343,10 @@ SHA-256(file) → already imported? → return the original import (duplicate_fi
 
 Since week 3 the rows go in through `COPY` (decision 21; until then, batched `INSERT … SELECT FROM UNNEST(…)`, decision 9).
 - The parsed, validated rows are serialised in memory to PostgreSQL's COPY **text** format: tab-separated, `\N` for NULL, and backslash escapes for `\`, tab and newlines. Text format keeps NULL and the empty string apart without per-column options, which CSV format doesn't.
-- They are streamed into a temp staging table, and one `INSERT … SELECT … ON CONFLICT` moves them into the real table.
-- The staging table's `ord` column preserves file order, so when a natural key repeats inside one file the first occurrence wins, exactly as before.
+- They are streamed into a temp staging table, and one `INSERT … SELECT` moves them into the real table.
+- The staging table's `ord` column preserves file order. `DISTINCT ON (<key>) … ORDER BY <key>, ord` keeps the first occurrence of a key repeated inside one file, exactly as before.
+- **Duplicates already stored are skipped with `NOT EXISTS`, not `ON CONFLICT DO NOTHING`** (decision 25). `ON CONFLICT` does a speculative insertion per row; at 1M orders the statement took 56–59 s with it and 32 s with the anti-join (J-011).
+- **An anti-join is race-free only if nobody else inserts the same keys meanwhile.** So each import first takes a transaction-scoped advisory lock per kind (`pg_advisory_xact_lock`). Imports of the same kind run one after another; different kinds still run in parallel. `tests/imports.rs` uploads two overlapping files at once: without the lock the test failed 3 runs out of 5 (one import hit the unique index), and with it 5 out of 5 passed.
 - Idempotency and the counts are unchanged; all week 1 import tests pass as they were.
 
 The import log line now splits the time into `parse_ms` (hashing, duplicate lookup and parsing) and `write_ms` (the whole transaction). Measured at 100k rows: parse 53–140 ms, write 5.8–6.7 s (§13, J-009).
@@ -342,7 +355,7 @@ The import log line now splits the time into `parse_ms` (hashing, duplicate look
 - **One transaction per file:** a failure (e.g. the database restarting mid-import) leaves no partial import behind. Retrying is safe, because nothing was claimed.
 - **Counts:** `rows_total = inserted + duplicate + rejected`, enforced by the `imports_counts_add_up` constraint. `rows_duplicate` counts valid rows already stored under their natural key, e.g. from an overlapping export.
 - **Row errors still use `UNNEST` batches,** which bind one array per column, so a 5,000-row INSERT has about 10 parameters (Postgres allows at most 65,535 per statement).
-- **Explicit `ON CONFLICT (<key>)` targets:** only the natural key is treated as a duplicate. Any other constraint violation still raises an error instead of being silently dropped.
+- **Only the natural key is treated as a duplicate.** Any other constraint violation still raises an error instead of being silently dropped. The unique indexes remain the final guard: if an insert ever bypassed the lock, a clash would fail the import (and roll it back), not corrupt it.
 - **Static SQL only:** sqlx 0.9 accepts only `&'static str` SQL, so queries can't be built from runtime strings. The shared column list is spliced in with `concat!`.
 - **Rows containing a NUL byte are rejected:** Postgres `text` can't store NUL, so one such row would otherwise fail the whole import.
 
@@ -995,6 +1008,42 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
   Both are pending decisions for the week 3 checkpoint.
 - The same UNNEST code path measured 5.84 / 6.87 s today against 4.66 / 5.39 s on 2026-12-07. Day-to-day variance on this machine (Docker Desktop's WSL2 VM) is therefore around 25%, which is why before and after were measured on the same day.
 
+**Import and reconciliation at 1M orders, week 3** (M1, 2026-12-08)
+- **Stack:** release image, with the API alone (`ROLE=api`, port 8082) plus 2 worker containers (`ROLE=worker`), against a dedicated `ledgerloop_bench` database in the compose Postgres (default settings, `shared_buffers` 128 MB).
+- **Dataset:** simulated, `uv run datagen --orders 1000000 --days 30 --seed 42 --cycles-per-day 3 --sweep-rate 0.2 --out data/bench-1m`. That gives 1,001,000 order rows, 1,026,901 settlement rows, 132 bank rows, 108 batches, 1 sweep and 17,109 anomalies.
+- **Method:** imports by `curl -F` into empty tables, timed by the server's `elapsed_ms`; the reconciliation by `POST /reconciliations` and the job's `result.elapsed_ms`.
+- **Before vs after:** "Before" is the code of commit `0b04bae` (COPY + `ON CONFLICT`, all FKs). "After" adds decisions 23–25.
+
+| Step | Before | After | Change |
+|---|---|---|---|
+| Import orders, 1,001,000 rows | 67.8 s (parse 1.2 s, write 66.7 s) = 14,800 rows/s | **39.0 s** (parse 1.6 s, write 37.5 s) = **25,700 rows/s** | −42% |
+| Import settlements, 1,026,901 rows | 77.9 s (parse 1.5 s, write 76.5 s) = 13,200 rows/s | **42.1 s** (parse 1.3 s, write 40.8 s) = **24,400 rows/s** | −46% |
+| Import bank, 132 rows | 0.09 s | 0.01 s | n/a |
+| Reconciliation job (1 run before; 3 runs after) | 96.2 s: load 3.5, match 3.3, **write 89.4 s** | **11.1 / 11.9 / 13.1 s** (median 11.9 s): load 3.0–4.5, match 2.9–3.2, write 5.2–5.9 s | −88% |
+| Reconciliation throughput | 10,400 orders/s | **84,000 orders/s** (median) | |
+| Peak memory of the worker (`VmHWM`) | 979,820 kB | 979,628–979,884 kB | none (decision 26) |
+| Accuracy (`recon-eval --run-id 1`) | 17,109 / 17,109, 0 FP, ₹ exact; groupings 107 / 107; sweeps 1 / 1; auto-match 99.5% | identical | |
+
+- An intermediate measurement isolates the match-table FKs. With only the order and settlement-line FKs dropped, the 1M run took 36.2 s (write 30.1 s). `EXPLAIN ANALYZE` then showed the remaining run-id FK at 27.0 s of the 30.7 s insert of the 995,151 order matches (3.2 s without it), so that FK was dropped too.
+- **`COLLATE "C"` on its own** (decision 24, measured before decision 25) gave **no measurable end-to-end gain**: 100k orders 5.73–5.94 s against 5.72 s, and 1M orders 66.7 s against 67.8 s (settlements 76.3 s against 77.9 s), within this machine's day-to-day variance. The time was in `ON CONFLICT` and the `import_id` FK, not in comparing strings (J-011).
+- Where the 1M orders import still goes (`EXPLAIN ANALYZE` of the insert, anti-join, empty table): 32.0–32.6 s, of which the `import_id` FK trigger takes 25.8–25.9 s. That FK was kept by choice (J-009).
+- `docker stats` sampled a maximum of 661.6 MiB for the worker during the run with 36.2 s; it samples once a second, so `VmHWM` is the number to quote.
+
+**Import at 100k after decisions 24–25** (`scripts/bench_import.sh`, 3 runs, same day): orders **3.20 / 3.29 / 3.72 s** (median 3.29 s = 30,400 rows/s; it was 5.72 s with `ON CONFLICT`), settlements **4.04 / 4.15 / 4.41 s** (median 4.15 s = 24,700 rows/s; it was 6.56 s).
+
+**Worker kill test** (same stack and dataset, 2026-12-08). A reconciliation was queued; the worker holding it was killed with `docker kill` 5.7 s into the run.
+
+| Event (UTC) | Time |
+|---|---|
+| worker 1 claims job 1 (attempt 1) | 08:31:39.594 |
+| `docker kill` worker 1, mid-run | 08:31:45.285 |
+| worker 2 claims job 1 (attempt 2) and marks run 1 `failed` ("abandoned: the job's lease expired …") | 08:32:39.628 |
+| run 2 succeeds (12.6 s, 17,109 exceptions) | 08:32:52.218 |
+
+- The takeover came **60.03 s after the claim**: the lease is 60 s, and the dead worker never sent its first heartbeat (due at 20 s). From the kill it took 54.3 s.
+- Job 1 ended `succeeded` with `attempts` 2; from enqueue to success it took 72.9 s.
+- A crash therefore costs at most one lease, plus a re-run from scratch.
+
 **Accuracy, week 3** (M1, 2026-12-08; matcher with pass order A → B → Stage 4 → C, decision 22). Each scenario was run by `scripts/eval_smoke.sh` against a debug build (`ROLE=all`) on a freshly created, empty database. All three use 5,000 orders over 60 days with seed 11; only the generator flags differ.
 
 | Scenario (`DATAGEN_ARGS`) | Batches / sweeps | Anomalies found | batch_mismatch | Batch → bank grouping (vs `payouts.csv`) | Auto-match rate |
@@ -1029,12 +1078,16 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 14 | Bank rows without a UTR: exact amount in a 2-day window, then a tolerance pass accepted only when the pairing is unique from both sides | Exact amount only; nearest amount, greedy | Catches batch mismatches that arrive without a UTR without ever guessing: an ambiguous case stays unmatched and is reported. Tolerance = max(1% of the batch, ₹1); window = settled_on to +2 days. | 2026-12-07 |
 | 15 | Eval reads exceptions through the API (`GET /recon-runs/{id}/exceptions`); runs are synchronous in week 2 | Eval queries Postgres directly; a CLI that writes a CSV | The eval depends only on the public contract, not the schema, and exercises the same API weeks 3–5 build on. | 2026-12-07 |
 | 16 | Defaults: fee tolerance 1 paisa; `missing_settlement` only once `business_date + 3 ≤ as_of` (default `as_of` = latest bank date); severity high ≥ ₹10,000, medium ≥ ₹500 or unexplained money | Zero tolerance; no `as_of` cut-off | A cut-off prevents false "missing" reports for orders still inside their settlement window; a 1-paisa tolerance absorbs rounding differences but can't hide the smallest real overcharge (24 paise). | 2026-12-07 |
-| 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. | 2026-12-07 |
+| 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. *Superseded by decision 23.* | 2026-12-07 |
 | 18 | Many-to-one (Stage 4): day totals first, then an exact meet-in-the-middle subset-sum over the leftover batches in the window, capped at 30 candidates, accepted only with exactly one solution | Day totals only; greedy accumulation by date; integer programming / a global assignment over all rows | Day totals catch the common case cheaply; the subset search catches sweeps that span days or skip a cycle. Requiring a unique exact solution keeps the "never guess" rule of decision 14. MITM makes 30 candidates cost 2 × 2^15 sums instead of 2^30. A global assignment is NP-hard and buys nothing measurable over a fixed processing order. The generator gained payout cycles and sweeps, with `payouts.csv` as the answer key, to test it. | 2026-12-08 |
 | 19 | Background jobs: one binary with a `ROLE` flag (`api`, `worker`, `all`); a Postgres `jobs` table claimed with `FOR UPDATE SKIP LOCKED`; 60 s leases with 20 s heartbeats; `attempts` as the fencing token; 3 attempts with 5 s × 2^n backoff (cap 5 min, ±20% jitter) | A separate worker binary; in-process background tasks in the API only; an external queue (Redis, RabbitMQ) | One image to build, test and deploy, scaled per role in compose. Postgres is already there and gives transactional enqueueing with no new infrastructure; SKIP LOCKED makes it a correct multi-consumer queue at this volume. Leases plus fencing survive worker crashes and stalls without a coordinator. | 2026-12-08 |
 | 20 | Exception status in an `exception_states` table keyed by the stable `exception_key`, plus an append-only `exception_events` history | A status column on `exceptions`, copied forward into each new run; a status column updated in place across runs | Runs stay immutable snapshots, and a status survives any number of runs with no copy step that could miss or duplicate. The key already identifies "the same problem" (week 2). One row per key keeps PATCH a single-row update under a row lock. | 2026-12-08 |
 | 21 | Import rows with `COPY` (text format) into a temp staging table, then `INSERT … SELECT … ORDER BY ord ON CONFLICT DO NOTHING`, in the import's one transaction | Keep UNNEST batches; `COPY` straight into the target table | COPY is Postgres's bulk-load path. Staging keeps the natural-key dedup and the exact `rows_inserted` count, which a direct COPY can't do (it fails on the first duplicate). **Measured:** only 2–5% faster at 100k, because the cost is per-row work inside the table (J-009), not the transfer. | 2026-12-08 |
 | 22 | Pass order A → B → Stage 4 → C: the many-to-one search (exact sums) runs before the tolerance pass | Stage 4 after pass C (the week 3 step 2 order); a closest-amount tie-break in pass C | Exact evidence first. A sweep member within 1% of a short-paid single credit made pass C see two candidates, so a real `batch_mismatch` was reported as a missing payout plus an orphan (2 FN, 2 FP in the sweep-heavy eval, J-010). A tie-break would guess, against decision 14. Risk accepted: Stage 4 now also sees the mismatched single credits and their batches; it only accepts a unique exact sum, so a wrong match needs a coincidence to the paisa. | 2026-12-08 |
+| 23 | No foreign keys on `order_settlement_matches` (about one row per order per run); keep them on `batch_bank_matches` and `exceptions` | Keep all FKs (decision 17); stop storing per-order matches | **Measured at 1M orders:** the run took 96.2 s, of which the write was 89.4 s. Dropping the order and line FKs gave 36.2 s; dropping the run-id FK too gave 11.9 s (median of 3). The references hold by construction (one transaction, ids just read, nothing deleted). Keeping per-order matches keeps the audit trail that `GET /matches?type=order` serves. Cost: no cascade, so resets must name the table (J-012). | 2026-12-08 |
+| 24 | `COLLATE "C"` on the machine-identifier columns (`order_id`, `txn_id`, `account_ref`, `exception_key`) | Keep the database collation (`en_US.utf8`); `COLLATE "C"` for the whole database | Byte comparison is the correct meaning for ids and matches Rust's sort order. It was measured ~5× faster for the unique index in isolation (J-009). **But end to end it made no measurable difference** (100k 5.73–5.94 s vs 5.72 s; 1M 66.7 s vs 67.8 s), because `ON CONFLICT` and the `import_id` FK dominated (J-011). Kept for correctness, not speed. | 2026-12-08 |
+| 25 | Import dedup with `DISTINCT ON` + `NOT EXISTS` instead of `ON CONFLICT DO NOTHING`, under a per-kind `pg_advisory_xact_lock` | Keep `ON CONFLICT` (no lock needed); drop the `import_id` FK too | **Measured:** the 1M orders insert went from 56–59 s to 32 s, and the 1M imports from 66.7 / 76.3 s (with decision 24 alone) to 39.0 / 42.1 s; at 100k, 5.72 / 6.56 s became 3.29 / 4.15 s. The price is that imports of one kind run one at a time, which is fine for a few uploads a day per merchant. The lock makes the anti-join race-free (tested); the unique indexes remain as the final guard. The `import_id` FK (~26 s per 1M rows) stays by the developer's choice. | 2026-12-08 |
+| 26 | The matcher keeps loading a whole run into memory: no batching | Process per IST business-day window, with overlap for settlement lag and sweeps | **Measured:** peak RSS 979,820 kB (`VmHWM`) for 1M orders over 30 days, about 1 KB per order, and it grows linearly. 1M orders a month is far above the target merchant's volume. Windowing adds edge cases (lag, sweeps across days) for no measured need; it is recorded as future work. | 2026-12-08 |
 
 ## 15. Security and privacy
 
@@ -1057,6 +1110,9 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 - **Workflow:** any status may follow any other (no state machine); there are no users or permissions yet, so `assignee` is free text. A key whose amount changes between runs (say, a larger shortfall) keeps its status: resolving it once hides a later, bigger version of the same problem.
 - **Daily report** reads orders and lines from the current tables rather than the run's snapshot, so imports after the run skew it until the next run.
 - **Jobs:** workers poll (1 s when idle) rather than using `LISTEN/NOTIFY`; each worker runs one job at a time; finished jobs are never deleted (no retention yet); `peak_rss_kb` is per process, not per job, and Linux-only. A worker that lost its lease still finishes its computation before its write is refused: wasted work, never wrong data.
+- **The matcher holds a whole run in memory** (decision 26): ~980 MB peak at 1M orders over 30 days. Per-business-day windows would bound it, at the cost of handling settlement lag and sweeps across window edges.
+- **Imports of one kind run one at a time** (decision 25). Many merchants uploading at once would queue behind each other; a lock per (kind, merchant) would fix that once there are merchants.
+- **`order_settlement_matches` has no foreign keys** (decision 23): its integrity relies on the matcher being the only writer and on nothing deleting runs or input rows.
 - **The database enforces "one row, one batch" only for the one-to-one methods** (partial unique index). That a row used by Stage 4 is not also used by a one-to-one method is guaranteed by the matcher, not by a constraint.
 
 ## 17. Glossary

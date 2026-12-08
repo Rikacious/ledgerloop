@@ -360,3 +360,24 @@ async fn upload_over_the_size_limit_is_rejected_with_413(pool: PgPool) {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(count(&pool, "imports").await, 0);
 }
+
+/// Decision 25: rows are deduplicated with NOT EXISTS, which is race-free only because
+/// imports of one kind take turns (advisory lock). Two overlapping files uploaded at the
+/// same time must both succeed and store every order exactly once.
+#[sqlx::test]
+async fn concurrent_overlapping_imports_both_succeed(pool: PgPool) {
+    let full = Upload::new("orders", "orders.csv", fixture("orders.csv"));
+    let part = Upload::new("orders", "first-300.csv", head("orders.csv", 300));
+    let ((status_a, a), (status_b, b)) = tokio::join!(post(&pool, &full), post(&pool, &part));
+    assert_eq!(status_a, StatusCode::CREATED, "{a}");
+    assert_eq!(status_b, StatusCode::CREATED, "{b}");
+
+    let stored = count(&pool, "orders").await;
+    let inserted = a["rows_inserted"].as_i64().unwrap() + b["rows_inserted"].as_i64().unwrap();
+    assert_eq!(
+        inserted, stored,
+        "every order stored once, by one of the two imports"
+    );
+    let valid = data_rows(&fixture("orders.csv")) - malformed_lines("orders.csv").len() as u64;
+    assert_eq!(stored as u64, valid);
+}

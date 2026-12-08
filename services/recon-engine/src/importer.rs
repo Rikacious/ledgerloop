@@ -182,6 +182,15 @@ pub async fn import_file(pool: &PgPool, new: NewImport) -> Result<ImportSummary,
         return summary_of(pool, existing, true).await;
     };
 
+    // One import per kind at a time (decision 25): the inserts below skip existing keys with
+    // NOT EXISTS instead of ON CONFLICT, which is only race-free if no other transaction is
+    // inserting the same kind meanwhile. Released at commit or rollback.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(IMPORT_LOCK_NAMESPACE)
+        .bind(new.kind.lock_key())
+        .execute(&mut *tx)
+        .await?;
+
     let inserted = match &parsed {
         ParsedFile::Orders(p) => insert_orders(&mut tx, import_id, &p.rows).await?,
         ParsedFile::Settlements(p) => insert_settlements(&mut tx, import_id, &p.rows).await?,
@@ -355,9 +364,18 @@ async fn copy_to_staging(
     Ok(())
 }
 
-// Each kind: COPY the parsed rows into a staging table, then one INSERT ... SELECT with the
-// same ON CONFLICT target as before (decision 21). The `ord` column keeps file order, so
-// when a key repeats inside one file the first occurrence wins, as with the UNNEST inserts.
+/// First key of `pg_advisory_xact_lock(int, int)` for imports; the second is the kind.
+const IMPORT_LOCK_NAMESPACE: i32 = 0x1e_d6e7;
+
+// Each kind: COPY the parsed rows into a staging table (decision 21), then one
+// INSERT ... SELECT that deduplicates without ON CONFLICT (decision 25):
+// - DISTINCT ON (key) ... ORDER BY key, ord keeps the first occurrence of a key repeated
+//   inside the file, as before;
+// - NOT EXISTS skips keys already in the table (an overlapping file);
+// - the outer ORDER BY ord inserts in file order.
+// ON CONFLICT did the same, but as a speculative insertion per row: 56-59 s against 32 s
+// for 1M orders (J-011). NOT EXISTS is safe only under the per-kind advisory lock taken in
+// `import_file`.
 
 async fn insert_orders(
     tx: &mut Tx<'_>,
@@ -393,8 +411,9 @@ async fn insert_orders(
              payment_method, payment_id, status, refunded_paise, import_id)
          SELECT order_id, created_at, business_date, customer_ref, amount_paise,
                 payment_method, payment_id, status, refunded_paise, $1
-         FROM stage_orders ORDER BY ord
-         ON CONFLICT (order_id) DO NOTHING",
+         FROM (SELECT DISTINCT ON (order_id) * FROM stage_orders ORDER BY order_id, ord) s
+         WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.order_id = s.order_id)
+         ORDER BY ord",
     )
     .bind(import_id)
     .execute(&mut **tx)
@@ -443,8 +462,9 @@ async fn insert_settlements(
              net_paise, import_id)
          SELECT txn_id, txn_type, payment_id, order_ref, settlement_id, settlement_utr,
                 settled_on, txn_at, method, gross_paise, fee_paise, gst_paise, net_paise, $1
-         FROM stage_settlements ORDER BY ord
-         ON CONFLICT (txn_id) DO NOTHING",
+         FROM (SELECT DISTINCT ON (txn_id) * FROM stage_settlements ORDER BY txn_id, ord) s
+         WHERE NOT EXISTS (SELECT 1 FROM settlement_lines l WHERE l.txn_id = s.txn_id)
+         ORDER BY ord",
     )
     .bind(import_id)
     .execute(&mut **tx)
@@ -486,8 +506,11 @@ async fn insert_bank(
              ref_no, debit_paise, credit_paise, balance_paise, account_ref, import_id)
          SELECT row_fingerprint, txn_date, value_date, narration, ref_no, debit_paise,
                 credit_paise, balance_paise, $1, $2
-         FROM stage_bank ORDER BY ord
-         ON CONFLICT (account_ref, row_fingerprint) DO NOTHING",
+         FROM (SELECT DISTINCT ON (row_fingerprint) * FROM stage_bank
+               ORDER BY row_fingerprint, ord) s
+         WHERE NOT EXISTS (SELECT 1 FROM bank_transactions b
+                           WHERE b.account_ref = $1 AND b.row_fingerprint = s.row_fingerprint)
+         ORDER BY ord",
     )
     .bind(account_ref)
     .bind(import_id)
