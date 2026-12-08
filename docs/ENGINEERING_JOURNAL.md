@@ -27,6 +27,7 @@
 | [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | 2026-12-07 | 2 | API | `finished_at = now()` recorded the write transaction's start, not the end of the run | resolved | > 1 h |
 | [J-008](#j-008-recon-eval-crashed-printing--on-windows) | 2026-12-07 | 2 | eval | `recon-eval` crashed printing "₹" on a Windows console (cp1252) | resolved | ~15–30 min |
 | [J-009](#j-009-copy-made-imports-only-2-5-faster-the-time-was-in-an-fk-check-and-a-collation-aware-index) | 2026-12-08 | 3 | ingestion | COPY instead of UNNEST saved only 2–5%: ~95% of import time is an FK trigger and a collation-aware unique index | open (decision at the week 3 checkpoint) | _to confirm_ |
+| [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass) | 2026-12-08 | 3 | matcher | Sweep-heavy eval: 2 of 18 batch mismatches reported as missing payout + orphan; a sweep member made pass C ambiguous | resolved | _to confirm_ |
 
 ## Session log
 
@@ -502,6 +503,61 @@ _To do after the decision:_ re-run `scripts/bench_import.sh` (3 runs, 100k), the
 
 **Lesson / interview takeaway**
 Profile before optimising. The change that "obviously" mattered (the wire protocol: COPY vs parameter arrays) moved the numbers by 2–5%. The real costs were per-row work inside the database: an FK trigger and locale-aware string comparison in a unique index. Building the table up one index and constraint at a time found that second cost in four queries.
+
+### J-010: A sweep member hid a batch mismatch from the tolerance pass
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 3
+- **Component:** matcher
+- **Severity:** major (correctness: wrong exception kinds and wrong ₹ at stake)
+- **Time spent:** _to confirm with the developer_
+
+**Context**
+Week 3 step 6, the accuracy re-run. The planned scenarios (defaults; `--cycles-per-day 3 --sweep-rate 0.2`) scored 100%. A harder one was added on purpose: more no-UTR rows and many more sweeps (`--cycles-per-day 3 --utr-missing-rate 0.3 --sweep-rate 0.5`; 5,000 orders / 60 days, seed 11; 189 batches, 28 sweeps).
+
+**Problem**
+```
+| batch_mismatch     | 18 | 16 | 16 | 0 | 2 | 100.0% |  88.9% |
+| orphan_bank_credit | 19 | 21 | 19 | 2 | 0 |  90.5% | 100.0% |
+| all payouts        | 139 | 137 exact | 0 wrong | 2 unmatched |
+```
+Two injected batch mismatches (`setl_20261123_01`, Δ ₹15.01; `setl_20261208_02`, Δ ₹157.48) came out as a `missing_payout` for the whole batch plus an `orphan_bank_credit` for the whole credit. The ₹ at stake was reported as about ₹25,000 and ₹40,000 each way, instead of ₹15 and ₹157.
+
+**Investigation**
+1. Both differences are far inside the tolerance (0.06% and 0.39% against 1%), so pass C should have paired them.
+2. Pass C accepts a pair only when the batch has one candidate row *and* the row has one candidate batch (decision 14). The candidates of each credit, from `settlements.csv` and `payouts.csv`:
+
+   | No-UTR credit | Real batch | Second batch within 1% | Who really pays the second batch |
+   |---|---|---|---|
+   | 2026-11-23, ₹25,395.57 | `setl_20261123_01`, ₹25,380.56 | `setl_20261123_02`, ₹25,650.71 (Δ ₹255.14, limit ₹256.50) | the 11-24 sweep of ₹78,860.24 |
+   | 2026-12-08, ₹40,946.76 | `setl_20261208_02`, ₹40,789.28 | `setl_20261208_03`, ₹41,292.64 (Δ ₹345.88, limit ₹412.92) | the 12-08 sweep of ₹1,23,910.03 |
+
+3. Stage 4 ran after pass C. When pass C looked, the sweep members were still unclaimed, so each credit had two candidates and was correctly left alone as ambiguous. Stage 4 then matched the sweeps (exactly) but never revisits single credits.
+
+**Root cause**
+Pass order. The approximate pass (C) ran before an exact one (Stage 4), so a batch that exact evidence would have assigned elsewhere still counted as a competing candidate.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Run Stage 4 before pass C (A → B → Stage 4 → C) | All exact evidence before any approximate evidence; a one-line move; no new rule | Stage 4 also sees mismatched single credits and their batches; it can only take them on a unique exact sum (a coincidence to the paisa) |
+| Keep the order, document the miss | No code change; "ambiguous → report" is still honest | A real batch mismatch is reported as two large false alarms with the wrong ₹ |
+| Tie-break pass C by the closest amount | Simple | A guess; breaks decision 14's "never guess" rule |
+
+**Resolution**
+Moved the `match_many_to_one` call between pass B and pass C in `match_batches` (`services/recon-engine/src/recon/matcher.rs`). Decision 22; DOCUMENTATION §7.2 and §7.3 updated. New unit test `a_sweep_member_does_not_make_a_short_payment_ambiguous` uses the real amounts from the 11-23 case.
+
+**Verification**
+- The new unit test fails on the old order and passes on the new one (checked by swapping the order back temporarily).
+- Sweep-heavy eval: 119 / 121 → **121 / 121**, batch_mismatch 16 / 18 → **18 / 18**, orphans 21 raised → **19**, groupings 137 / 139 → **139 / 139**.
+- Defaults (96 / 96) and `--cycles-per-day 3 --sweep-rate 0.2` (121 / 121, groupings 183 / 183) are unchanged. 93 Rust tests pass.
+
+**Lesson / interview takeaway**
+"Unambiguous from both sides" depends on what's still in the pool. When passes have different strengths of evidence, run them strongest first, so weaker passes only see what stronger ones couldn't explain. The bug only appeared when the eval was deliberately made harder than the plan asked: a 100% score on the planned scenarios had hidden it.
+
+**AI assistance**
+Claude Code found the two competing candidates from the CSVs and proposed the three options. The developer chose to reorder the passes.
 
 ## Week reviews
 

@@ -376,6 +376,20 @@ fn match_batches(
         }
     }
 
+    // Stage 4 (many-to-one) runs before pass C: all exact evidence is used before any
+    // approximate evidence. A sweep is exact to the paisa, so it claims its batches first;
+    // otherwise a sweep member within 1% of a short-paid single credit makes that credit
+    // look ambiguous to pass C, and a batch_mismatch turns into missing_payout + orphan
+    // (J-010).
+    let notes = match_many_to_one(
+        &batches,
+        &rows,
+        &mut row_used,
+        &mut batch_row,
+        &in_window,
+        out,
+    );
+
     // Pass C: amount within tolerance, accepted only when the pairing is unambiguous from
     // both sides. Anything ambiguous stays unmatched and is reported, never guessed.
     let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); batches.len()];
@@ -404,15 +418,6 @@ fn match_batches(
             batch_row[bi] = Some((ri, BatchMatchMethod::AmountTolerance));
         }
     }
-
-    let notes = match_many_to_one(
-        &batches,
-        &rows,
-        &mut row_used,
-        &mut batch_row,
-        &in_window,
-        out,
-    );
 
     // Results.
     for (bi, batch) in batches.iter().enumerate() {
@@ -1165,6 +1170,43 @@ mod tests {
         let found: Vec<_> = kinds(&out).into_iter().map(|k| (k.0, k.2)).collect();
         assert_eq!(found, vec![(ExceptionKind::OrphanBankCredit, 12_345)]);
         assert_eq!(out.counts.subset_ambiguous, 0);
+    }
+
+    /// J-010, from the sweep-heavy eval: `setl_3b` is within 1% of the short-paid single
+    /// credit, but a later sweep really pays it. Stage 4 must claim it before pass C looks,
+    /// or the single credit has two candidates and its mismatch is never reported.
+    #[test]
+    fn a_sweep_member_does_not_make_a_short_payment_ambiguous() {
+        let mut w = World::default();
+        w.batch(1, 2_620_286, 2, "setl_2c");
+        w.batch(2, 2_538_056, 3, "setl_3a");
+        w.batch(3, 2_565_071, 3, "setl_3b"); // within 1% of the row below
+        w.batch(4, 2_700_667, 4, "setl_4c");
+        w.bank(3, None, 2_539_557, GATEWAY); // pays setl_3a, 15.01 too much
+        w.bank(4, None, 7_886_024, GATEWAY); // sweep: setl_2c + setl_3b + setl_4c
+        let out = w.run(10);
+        let subset = BatchMatchMethod::SubsetSum;
+        assert_eq!(
+            methods(&out),
+            vec![
+                ("setl_2c".into(), subset, 7_886_024),
+                (
+                    "setl_3a".into(),
+                    BatchMatchMethod::AmountTolerance,
+                    2_539_557
+                ),
+                ("setl_3b".into(), subset, 7_886_024),
+                ("setl_4c".into(), subset, 7_886_024),
+            ]
+        );
+        assert_eq!(
+            kinds(&out),
+            vec![(
+                ExceptionKind::BatchMismatch,
+                "batch_mismatch:setl_3a".into(),
+                1_501
+            )]
+        );
     }
 
     #[test]

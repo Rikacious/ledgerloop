@@ -381,7 +381,7 @@ An order that is unmatched but not yet past T+3 is counted (`orders_unmatched`) 
 | B: exact amount | bank row has **no** UTR, `value_date` in `[settled_on, settled_on + 2]`, amount = batch net | nearest date, then lowest id |
 | C: tolerance | no UTR, same window, \|amount − net\| ≤ max(1% of \|net\|, ₹1), same sign; raises `batch_mismatch` | accepted **only if** the batch has exactly one candidate *and* that row has exactly one candidate batch; otherwise both stay unmatched (decision 14) |
 
-**Stage 4: many-to-one** (§7.3) then looks at the no-UTR rows still unmatched, for credits that pay several batches at once.
+**Stage 4: many-to-one** (§7.3) runs **between passes B and C**, on the no-UTR rows still unmatched, for credits that pay several batches at once. The order is A → B → Stage 4 → C: all exact evidence (a UTR, an exact amount, an exact sum) is used before the one approximate pass. Until week 3 step 6, Stage 4 ran after pass C. A sweep member that happened to be within 1% of a short-paid single credit then made that credit ambiguous for pass C, so the `batch_mismatch` came out as a `missing_payout` plus an `orphan_bank_credit` (J-010, decision 22).
 
 Leftovers: an unmatched gateway bank row is an `orphan_bank_credit` (Δ = amount), and an unmatched batch is a `missing_payout` (Δ = |net|). A row that *has* a UTR matching no batch is never used by passes B or C: a reference pointing nowhere is unexplained money, not a fallback candidate.
 
@@ -403,7 +403,7 @@ Code: `recon/matcher.rs` (`match_many_to_one`), `recon/subset.rs`. Decision 18.
 
 **Problem.** A gateway sometimes pays several settlement batches with one bank credit (a "sweep"): two payout cycles that fell on a bank holiday, or a held payout released with the next one. If the credit carries no UTR, nothing in the bank row says which batches it pays; only its amount and date do. Stages 2A–C are one-to-one, so without Stage 4 a sweep shows up as one `orphan_bank_credit` plus a `missing_payout` per batch it paid: false alarms, with real money at stake in each.
 
-**Input to Stage 4:** the gateway rows still unmatched after pass C that have **no UTR** (a row whose UTR matches no batch is unexplained money, as in Stage 2), and the batches still unmatched.
+**Input to Stage 4:** the gateway rows still unmatched after pass B that have **no UTR** (a row whose UTR matches no batch is unexplained money, as in Stage 2), and the batches still unmatched.
 
 **Algorithm.** Rows are taken in (`value_date`, id) order. For each row, the **candidates** are the leftover batches with `settled_on` in `[value_date − 2, value_date]` and the same sign as the row, sorted by (`settled_on`, `settlement_id`). With fewer than 2 candidates there is nothing to do.
 1. **Day totals.** Group the candidates by `settled_on`. If exactly one day has at least two batches whose nets add up to the row, the row pays that whole day (`day_total`). This is the common real case (a day's cycles paid together) and costs O(k), so it also works above the cap.
@@ -995,6 +995,18 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
   Both are pending decisions for the week 3 checkpoint.
 - The same UNNEST code path measured 5.84 / 6.87 s today against 4.66 / 5.39 s on 2026-12-07. Day-to-day variance on this machine (Docker Desktop's WSL2 VM) is therefore around 25%, which is why before and after were measured on the same day.
 
+**Accuracy, week 3** (M1, 2026-12-08; matcher with pass order A → B → Stage 4 → C, decision 22). Each scenario was run by `scripts/eval_smoke.sh` against a debug build (`ROLE=all`) on a freshly created, empty database. All three use 5,000 orders over 60 days with seed 11; only the generator flags differ.
+
+| Scenario (`DATAGEN_ARGS`) | Batches / sweeps | Anomalies found | batch_mismatch | Batch → bank grouping (vs `payouts.csv`) | Auto-match rate |
+|---|---|---|---|---|---|
+| defaults (1 cycle a day, no sweeps) | 65 / 0 | **96 / 96**, 0 FP, ₹ exact 96 / 96 | 6 / 6 | 65 / 65 rows exact | 99.5% |
+| `--cycles-per-day 3 --sweep-rate 0.2` | 183 / 3 | **121 / 121**, 0 FP, ₹ exact 121 / 121 | 18 / 18 | 183 / 183 exact; sweeps 3 / 3 | 99.5% |
+| `--cycles-per-day 3 --utr-missing-rate 0.3 --sweep-rate 0.5` (sweep-heavy) | 189 / 28 | **121 / 121**, 0 FP, ₹ exact 121 / 121 | 18 / 18 | 139 / 139 exact; sweeps 28 / 28 | 99.5% |
+
+- **Before decision 22** (Stage 4 after pass C), the sweep-heavy scenario scored 119 / 121: batch_mismatch recall 16 / 18 (88.9%), 21 orphan credits raised for 19 injected (2 FP), groupings 137 / 139. Cause and fix: J-010. The other two scenarios scored the same before and after.
+- The sweep-heavy run's batch matches by method (before the fix): utr 87, subset_sum 69, amount_window 16, day_total 9, amount_tolerance 6.
+- The same caveat as week 2 applies: this generator shares its rules with the matcher. The sweep-heavy scenario is the first one that found a real matcher defect.
+
 ## 14. Design decisions
 
 <!-- TODO: One row per significant decision, added when it is made. -->
@@ -1020,8 +1032,9 @@ That dataset has 189 batches, 18 batch mismatches, 19 orphan credits and 3 sweep
 | 17 | Keep the foreign keys on the per-run match tables for now, though they make the result write ~30× slower (8.0 s vs 0.26 s for 99,515 rows) | Drop the FKs (integrity by construction); stop storing per-order matches | Correctness enforced by the database is kept until week 3's profiling and 1M-order benchmark show whether the cost matters at that scale; both alternatives are measured or costed in J-006. | 2026-12-07 |
 | 18 | Many-to-one (Stage 4): day totals first, then an exact meet-in-the-middle subset-sum over the leftover batches in the window, capped at 30 candidates, accepted only with exactly one solution | Day totals only; greedy accumulation by date; integer programming / a global assignment over all rows | Day totals catch the common case cheaply; the subset search catches sweeps that span days or skip a cycle. Requiring a unique exact solution keeps the "never guess" rule of decision 14. MITM makes 30 candidates cost 2 × 2^15 sums instead of 2^30. A global assignment is NP-hard and buys nothing measurable over a fixed processing order. The generator gained payout cycles and sweeps, with `payouts.csv` as the answer key, to test it. | 2026-12-08 |
 | 19 | Background jobs: one binary with a `ROLE` flag (`api`, `worker`, `all`); a Postgres `jobs` table claimed with `FOR UPDATE SKIP LOCKED`; 60 s leases with 20 s heartbeats; `attempts` as the fencing token; 3 attempts with 5 s × 2^n backoff (cap 5 min, ±20% jitter) | A separate worker binary; in-process background tasks in the API only; an external queue (Redis, RabbitMQ) | One image to build, test and deploy, scaled per role in compose. Postgres is already there and gives transactional enqueueing with no new infrastructure; SKIP LOCKED makes it a correct multi-consumer queue at this volume. Leases plus fencing survive worker crashes and stalls without a coordinator. | 2026-12-08 |
-| 21 | Import rows with `COPY` (text format) into a temp staging table, then `INSERT … SELECT … ORDER BY ord ON CONFLICT DO NOTHING`, in the import's one transaction | Keep UNNEST batches; `COPY` straight into the target table | COPY is Postgres's bulk-load path. Staging keeps the natural-key dedup and the exact `rows_inserted` count, which a direct COPY can't do (it fails on the first duplicate). **Measured:** only 2–5% faster at 100k, because the cost is per-row work inside the table (J-009), not the transfer. | 2026-12-08 |
 | 20 | Exception status in an `exception_states` table keyed by the stable `exception_key`, plus an append-only `exception_events` history | A status column on `exceptions`, copied forward into each new run; a status column updated in place across runs | Runs stay immutable snapshots, and a status survives any number of runs with no copy step that could miss or duplicate. The key already identifies "the same problem" (week 2). One row per key keeps PATCH a single-row update under a row lock. | 2026-12-08 |
+| 21 | Import rows with `COPY` (text format) into a temp staging table, then `INSERT … SELECT … ORDER BY ord ON CONFLICT DO NOTHING`, in the import's one transaction | Keep UNNEST batches; `COPY` straight into the target table | COPY is Postgres's bulk-load path. Staging keeps the natural-key dedup and the exact `rows_inserted` count, which a direct COPY can't do (it fails on the first duplicate). **Measured:** only 2–5% faster at 100k, because the cost is per-row work inside the table (J-009), not the transfer. | 2026-12-08 |
+| 22 | Pass order A → B → Stage 4 → C: the many-to-one search (exact sums) runs before the tolerance pass | Stage 4 after pass C (the week 3 step 2 order); a closest-amount tie-break in pass C | Exact evidence first. A sweep member within 1% of a short-paid single credit made pass C see two candidates, so a real `batch_mismatch` was reported as a missing payout plus an orphan (2 FN, 2 FP in the sweep-heavy eval, J-010). A tie-break would guess, against decision 14. Risk accepted: Stage 4 now also sees the mismatched single credits and their batches; it only accepts a unique exact sum, so a wrong match needs a coincidence to the paisa. | 2026-12-08 |
 
 ## 15. Security and privacy
 
