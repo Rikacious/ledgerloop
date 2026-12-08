@@ -3,7 +3,7 @@
 - **Date:** 2026-12-08
 - **Build-plan week:** 3
 - **Commits:** `d2d73f9` … `9d6f052`, plus this session-end docs commit
-- **CI:** not pushed yet, so no CI run for week 3
+- **CI:** [run 48022895742](https://github.com/Rikacious/ledgerloop/actions/runs/48022895742), green (Rust 1 m 48 s, Python 8 s, Eval 58 s)
 
 # What Week 3 built, and why
 

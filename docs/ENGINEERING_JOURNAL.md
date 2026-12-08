@@ -38,7 +38,7 @@
 | 2026-12-07 | Week 0 complete: repo + public GitHub remote, Postgres 16 + API in compose, `/health` with DB check, startup migrations, uv workspace, CI green on first run. Added `docs/daily-reports/` (entry 001) and made `/session-end` write a daily report. | sqlx-cli vs rustc 1.91 (J-001); `gh` not on PATH in the VS Code terminal until VS Code restarts | Week 1: define the three input formats (orders, gateway settlement, bank statement), then start `tools/datagen` |
 | 2026-12-07 (2) | Week 1 complete: datagen (formats, 7 anomaly types, ground truth, malformed rows), ingestion schema, float-free Rust parsers, idempotent `POST/GET /imports`, 100k benchmark (orders 21,490 rows/s, settlements 19,050 rows/s; 0 rows on re-import; 203/203 malformed rows reported). Pushed; CI green. Journal J-002 to J-005. | sqlx 0.9 `SqlSafeStr` (J-003); unexplained server-vs-curl clock gap (J-004) | Week 2: agree the matching approach (stages 1–3, exceptions) before implementing |
 | 2026-12-07 (3) | Week 2 complete: matching schema, pure matcher (stages 1–3, 9 exception kinds), runs API, `recon-eval`, CI eval job (DoD). Measured: 100% precision/recall on synthetic data (small, half-UTR, 100k); 100k run 6.31 s, ~95% of it writing matches. Pushed; CI green. Journal J-006 to J-008. | FK write cost (J-006, deferred); `now()` timestamp bug (J-007) | Week 3: many-to-one matching (stage 4), job runner, 1M benchmark; decide the FK question |
-| 2026-12-08 | Week 3 complete (commits `d2d73f9` … `9d6f052`): generator payout cycles and sweeps, Stage 4 many-to-one matching, background jobs with leases, exception workflow, matches and daily report, COPY import, 1M benchmark and checkpoint decisions 23–26. Measured at 1M: run 96.2 s → 11.9 s; imports 67.8 / 77.9 s → 39.0 / 42.1 s; accuracy 17,109 / 17,109. A harder eval found and fixed a real matcher defect (J-010). Kill test: takeover after the 60 s lease. Not pushed. | The collation fix moved nothing end to end; `ON CONFLICT` was the real cost (J-011). Dropping the FKs broke the bench reset's cascade (J-012). | Push and confirm CI green; then Week 4: the GST invoice extractor (agree the test-set approach and the LLM provider interface first) |
+| 2026-12-08 | Week 3 complete (commits `d2d73f9` … `9d6f052`): generator payout cycles and sweeps, Stage 4 many-to-one matching, background jobs with leases, exception workflow, matches and daily report, COPY import, 1M benchmark and checkpoint decisions 23–26. Measured at 1M: run 96.2 s → 11.9 s; imports 67.8 / 77.9 s → 39.0 / 42.1 s; accuracy 17,109 / 17,109. A harder eval found and fixed a real matcher defect (J-010). Kill test: takeover after the 60 s lease. Pushed; CI [run 48022895742](https://github.com/Rikacious/ledgerloop/actions/runs/48022895742) green. | The collation fix moved nothing end to end; `ON CONFLICT` was the real cost (J-011). Dropping the FKs broke the bench reset's cascade (J-012). | Week 4: the GST invoice extractor (agree the test-set approach and the LLM provider interface first) |
 
 ---
 
@@ -763,7 +763,7 @@ WEEK REVIEW TEMPLATE
     - 1M: 17,109 / 17,109 with 10/10 batch mismatches.
 - **Slipped (and why):**
   - matcher batching was not built: peak memory grows linearly, ~1 KB per order, so 1M orders a month fits in ~1 GB (decision 26, future work);
-  - the commits are not pushed yet, so CI hasn't run on week 3.
+  - nothing else: pushed, and CI [run 48022895742](https://github.com/Rikacious/ledgerloop/actions/runs/48022895742) is green (Rust 1 m 48 s, Python 8 s, Eval 58 s).
 - **Metrics snapshot** (M1, 2026-12-08):
   - 1M run: 96.2 s → 11.9 s (write 89.4 s → 5.2–5.9 s);
   - 1M imports: 67.8 / 77.9 s → 39.0 / 42.1 s; 100k imports: 5.72 / 6.56 s → 3.29 / 4.15 s;
@@ -772,7 +772,6 @@ WEEK REVIEW TEMPLATE
   - tests: 96 Rust, 79 Python.
 - **Biggest problem this week:** [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost). A fix chosen from an incomplete diagnosis moved nothing. Measuring the exact statement found that `ON CONFLICT` was the real cost. Close second: [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass), the first real matcher defect, found only because the eval was made harder than planned.
 - **Not done / carried over:**
-  - push the week's commits and confirm CI green;
   - the two slow read paths (per-run totals at write time would fix both, §16);
   - imports of one kind are serialised: a lock per (kind, merchant) once there are merchants;
   - the unexplained 0.36 s FK readings (J-011).
