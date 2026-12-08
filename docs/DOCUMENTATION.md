@@ -575,7 +575,130 @@ The backoff schedule is unit-tested with jitter off, and at both ends of the jit
 
 ### 7.7 Invoice extractor
 
-<!-- TODO: Pipeline steps, model and provider interface, JSON schema of extracted fields, prompt design, caching by file hash, rate limiting, token and cost logging. -->
+Code: `services/invoice-extractor/src/invoice_extractor/extract/`. One file goes through:
+
+```
+file bytes ─ sha256 ─► cache? ──hit──────────────────────────────┐
+                         │ miss                                   │
+                         ▼                                        ▼
+               rate limiter ─► Provider.extract ─► cache.put ─► parse (convert.py)
+                                                                  │
+                    GST rules (§7.8) ◄────────────────────────────┘
+                    evidence check (PDF text layer)
+                    confidence check
+                         │
+                         ▼
+               review decision: needs_review (with reasons) | extracted
+```
+
+The duplicate-bill check needs the database and runs in the service layer (§6).
+
+**Provider interface** (`provider.py`). `Provider.extract(bytes, media_type) -> ProviderResult` returns:
+- the extraction;
+- the requested and served model;
+- the token counts per hop;
+- the latency and stop reason.
+
+A call with no usable extraction raises `ProviderError(kind)`:
+
+| kind | Meaning | What happens |
+|---|---|---|
+| `refused` | The model, and any fallback, declined | Invoice goes to review (`llm_refused`); the tokens are still costed |
+| `truncated` | Hit `max_tokens` | Review (`llm_truncated`) |
+| `invalid_output` | No text, or JSON that doesn't match the schema | Review (`llm_invalid_output`) |
+| `unavailable` | 429 / 5xx / connection error after the SDK's retries | Raised: nothing to review, try later |
+| `config` | 400 / 401 / 403 / 404 | Raised: an operator must fix the key, model or request |
+
+Implementations:
+- `AnthropicProvider`, for production and the eval;
+- `FakeProvider`, for tests and CI: it answers by file hash, so no key, network or cost is needed.
+
+**The Anthropic call** (`anthropic_provider.py`, SDK `anthropic` 2.18, async client). The bindings were checked against the installed SDK (`inspect.signature`) and the Claude API docs, not guessed.
+- `client.beta.messages.create`, using the beta namespace because `fallbacks` and `betas` are beta parameters.
+- The file goes in as a `document` block (PDF) or an `image` block (JPEG/PNG), base64, followed by a one-line instruction.
+- `output_config.format` = JSON schema from `schema.py` (structured outputs). The reply is schema-valid JSON unless the model refused or was truncated. `stop_reason` is checked **before** reading content, and the JSON is still validated with pydantic.
+- `output_config.effort` from config (`LLM_EFFORT`, default `medium`). Opus 5.5 always thinks, so effort is the only depth control. Its default is `medium`, but Sonnet 5.5's is `high`, so effort is always sent explicitly, which keeps model comparisons fair.
+- Refusal fallback:
+  - `fallbacks="default"` with beta `server-side-fallback-2026-07-01`: a declined request is re-run server-side on Anthropic's recommended substitute for that refusal category;
+  - on a model without fallbacks (Haiku 5.5) the request runs on that model alone, so it is safe to send everywhere. `LLM_FALLBACKS=off` disables it;
+  - each hop's tokens come from `usage.iterations` (with the hop's model), so a fallback is priced at each model's own rate.
+- Retries: the SDK's own (`max_retries`, default 2, exponential backoff) for 429, 5xx and connection errors. Errors are caught most-specific first.
+
+**Extraction schema** (`schema.py`). Every value is a string, **as printed**: amounts with their commas, GSTINs character for character.
+- Each **header field** is `{value, confidence: high|medium|low, evidence}`. The header fields are:
+  - supplier and buyer name and GSTIN;
+  - invoice number;
+  - invoice date (value as `YYYY-MM-DD`, evidence as printed);
+  - place of supply (value as a 2-digit state code);
+  - taxable, CGST, SGST and IGST totals, round off and grand total.
+- **Line items** carry description, HSN, qty, unit price, taxable, rate (as printed), CGST/SGST/IGST (null when the row has no such column), and **one** confidence per line. Per-field evidence on every line would roughly double the output tokens, and output is the expensive side (5× input on every model used).
+- The JSON schema is generated from the pydantic models.
+  - `extra="forbid"` gives `additionalProperties: false`, which structured outputs require.
+  - There are no length or range constraints, which aren't supported. A test checks both.
+
+**Prompt** (`prompt.py`, `PROMPT_VERSION = "v1"`, part of the cache key). The main instruction: *report exactly what is printed, even when it looks wrong; never correct, compute or complete a value*. A model that fixes a wrong total would hide exactly the error the GST rules exist to catch. The prompt also defines the three confidence levels and asks for the shortest evidence (the number itself, the date as printed).
+
+**Parsing** (`convert.py`). Text → `GstInvoice`, using `parse_amount` and `parse_rate_bp` (§7.8):
+- a null tax-head total is 0;
+- the place of supply is the first 2-digit group of its value;
+- every value that fails to parse is reported by field (`unreadable_value`), never guessed. Then the rules can't run, and the invoice goes to review.
+
+**Evidence check** (`evidence.py`). For a PDF with a text layer (pypdf), for each key field:
+1. the evidence must occur in the page text;
+2. for a verbatim field (GSTIN, invoice number, amounts), the value must occur in its evidence.
+
+Both comparisons ignore case and all whitespace, because text extraction splits lines unpredictably.
+- This catches a made-up value, or one read from the wrong place (both tested on generated PDFs).
+- Photos and scanned PDFs have no text layer, so they rely on confidence alone.
+
+**Review decision** (`review.py`):
+- `needs_review` when any reason exists:
+  - `rule_failed` (per rule);
+  - `duplicate_invoice` (service);
+  - `low_confidence` (a key field or a line not `high`);
+  - `evidence_not_found`;
+  - `unreadable_value`;
+  - `llm_refused` / `llm_truncated` / `llm_invalid_output`.
+- Otherwise `extracted`, ready to approve.
+- The key fields are those that decide who is paid, how much, and whether the tax credit can be claimed: both GSTINs, invoice number and date, place of supply, and the six totals. Names are not key fields, because the GSTIN identifies the party.
+
+**Cache** (`cache.py`). Key = (file SHA-256, model, prompt version).
+- The same file is never sent twice for the same question. A hit costs ₹0, has 0 ms provider latency, and is logged as `cache_hit=True`.
+- A new model or prompt version is a new key.
+- The service keeps the cache in Postgres (§6); `MemoryCache` is for tests, and `NoCache` for the eval's measured runs.
+
+**Rate limit** (`ratelimit.py`). In-process: at most `LLM_MAX_CONCURRENCY` calls at once (a semaphore) and at most `LLM_REQUESTS_PER_MIN` starts in any 60 s window (a sliding window; waiters sleep until the oldest start leaves the window).
+- The limits are per process: with several replicas, divide the account's limits between them.
+- 429s that still happen are retried by the SDK.
+
+**Cost** (`cost.py`):
+- A price in USD per million tokens is numerically micro-USD per token, so prices are integers in micro-USD per **million** tokens, and cost = tokens × price / 10⁶, half up. Opus 5.5 at 3,000 in / 900 out = 12,000 + 18,000 = **30,000 micro-USD ($0.03)**.
+- Rupees use `USD_INR`, a configured assumption held as paise per USD (88.00 → 8,800); $0.03 → ₹2.64. Reports sum the micro-USD and convert once, so per-call paise rounding doesn't add up.
+- A model missing from the price table gets cost `None`: its tokens are stored and a warning is logged.
+
+| Model (USD per MTok) | Input | Output | Cache read | Cache write (5 min) |
+|---|---|---|---|---|
+| claude-opus-5-5 | 4 | 20 | 0.20 | 5 |
+| claude-sonnet-5-5 | 2 | 10 | 0.10 | 2.50 |
+| claude-haiku-5-5 | 0.10 (0.50 above 100K prompt tokens) | 0.50 (2.50) | 0.01 | 0.125 |
+| claude-opus-5, claude-opus-4-8 (fallback targets) | 5 | 25 | 0.50 | 6.25 |
+
+Each call logs: file hash prefix, served model, cache hit, tokens in/out, micro-USD, ₹ (paise), latency. Never the key, never the file content.
+
+**Tests** (`tests/test_extract.py`, 25, all with `FakeProvider` or a stub SDK client):
+- the schema meets the structured-output limits;
+- request shape (document vs image block, fallbacks on/off);
+- every stop reason and API error maps to its `ProviderError` kind;
+- a fallback's hops are priced per model;
+- cost arithmetic, including Haiku's long-prompt tier and cache tokens;
+- the cache prevents a second call;
+- the limiter caps concurrency at 3 of 12, and spaces 5 requests at 2/min to 0, 1, 60, 61, 120 s (fake clock).
+- The review decision on 30 generated invoices, PDFs and scans:
+  - a perfect read gets exactly its injected rule flag and no evidence misses against the real text layer;
+  - a planted value fails the evidence check;
+  - medium confidence and unreadable values go to review;
+  - a refusal goes to review with its tokens costed;
+  - an outage raises.
 
 ### 7.8 GST validation rules
 
@@ -1198,6 +1321,8 @@ Every amount is `{"text": "1,23,721.00", "paise": 12372100}`: the exact printed 
 | 25 | Import dedup with `DISTINCT ON` + `NOT EXISTS` instead of `ON CONFLICT DO NOTHING`, under a per-kind `pg_advisory_xact_lock` | Keep `ON CONFLICT` (no lock needed); drop the `import_id` FK too | **Measured:** the 1M orders insert went from 56–59 s to 32 s, and the 1M imports from 66.7 / 76.3 s (with decision 24 alone) to 39.0 / 42.1 s; at 100k, 5.72 / 6.56 s became 3.29 / 4.15 s. The price is that imports of one kind run one at a time, which is fine for a few uploads a day per merchant. The lock makes the anti-join race-free (tested); the unique indexes remain as the final guard. The `import_id` FK (~26 s per 1M rows) stays by the developer's choice. | 2026-12-08 |
 | 26 | The matcher keeps loading a whole run into memory: no batching | Process per IST business-day window, with overlap for settlement lag and sweeps | **Measured:** peak RSS 979,820 kB (`VmHWM`) for 1M orders over 30 days, about 1 KB per order, and it grows linearly. 1M orders a month is far above the target merchant's volume. Windowing adds edge cases (lag, sweeps across days) for no measured need; it is recorded as future work. | 2026-12-08 |
 | 27 | The invoice test set is synthetic only for week 4: 50 generated invoices in 5 layouts, 20% of single-page ones degraded to JPEG scans, with 6 GST rule violations injected at exact counts (§12.2) | Add ~10 real invoices with personal data masked; synthetic PDFs only, no scans | Synthetic data gives an exact answer key for every field and every flag, and needs no masking. The scans stand in for some real-world mess (resolution, skew, noise). Known gap: real invoices vary in ways a generator doesn't (handwriting, stamps, odd templates), so accuracy on them is unmeasured (§16) | 2026-12-08 |
+| 28 | Claude Opus 5.5 (`claude-opus-5-5`) extracts by default, behind a `Provider` interface; the eval runs Sonnet 5.5 and Haiku 5.5 on the same invoices, and the default is revisited with measured accuracy, cost and latency (§13) | Haiku 5.5 by default (cheapest: $0.10 / $0.50 per MTok, 40× cheaper than Opus); Sonnet 5.5 as the middle ground; OCR + regex with no LLM | A misread GSTIN or amount costs more than the call does, so start from the most capable model and let measured numbers justify stepping down. OCR + regex breaks on every new layout. The interface keeps the choice a config value (`LLM_MODEL`) | 2026-12-08 |
+| 29 | Per-field confidence rated by the model (high / medium / low) plus the printed evidence text; anything not `high`, or with evidence missing from the PDF's text layer, goes to review. The eval measures calibration (accuracy per confidence level) | Token log-probabilities (not exposed for Claude); always review everything; a second model as checker (twice the cost) | Self-rated confidence is cheap but can be miscalibrated, so two checks don't trust it: the evidence check verifies values against the PDF text where there is one, and the eval measures whether `high` really is more accurate. Hand-written GST rules catch arithmetic errors regardless | 2026-12-08 |
 
 ## 15. Security and privacy
 

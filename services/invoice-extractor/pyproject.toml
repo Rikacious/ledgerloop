@@ -3,7 +3,11 @@ name = "invoice-extractor"
 version = "0.1.0"
 description = "Reads GST purchase invoices with an LLM, validates them against GST rules, and hands approved payables to recon-engine"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "anthropic>=2.18.0",
+    "pydantic>=2.14.4",
+    "pypdf>=7.3.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]
