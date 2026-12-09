@@ -32,6 +32,10 @@
 | [J-012](#j-012-a-dropped-foreign-key-also-dropped-the-cascade-the-bench-reset-relied-on) | 2026-12-08 | 3 | matcher | After dropping the FKs, the benchmark's `TRUNCATE … CASCADE` left old match rows; the next run 1 hit a duplicate key | resolved | > 1 h |
 | [J-013](#j-013-the-invoice-generators-answer-key-had-invoices-with-two-problems) | 2026-12-08 | 4 | datagen | Invoice generator answer key: a duplicate could carry a second problem, a line-sum shift broke whole-rupee totals, and one duplicate overwrote another's source | resolved | 15–30 min |
 | [J-014](#j-014-anthropic-2x-is-built-on-httpx2-not-httpx) | 2026-12-08 | 4 | extractor | `ModuleNotFoundError: No module named 'httpx'`: anthropic 2.18 uses its own `httpx2`, and its exceptions take `httpx2` objects | resolved | 15–30 min |
+| [J-015](#j-015-the-outbox-would-have-dropped-every-approved-payable-on-a-404) | 2026-12-08 | 4 | extractor | The outbox treated recon-engine's 404 as permanent: every approved payable would have been dropped; now only 400/409/422 are final | resolved | < 15 min |
+| [J-016](#j-016-a-missing-api-key-gave-a-bare-http-500) | 2026-12-08 | 4 | extractor | No API key: anthropic 2.18 raises a plain `TypeError`, which escaped the error mapping as a bare 500; now a `config` error (502) | resolved | < 15 min |
+| [J-017](#j-017-vitest-failed-every-suite-from-a-lowercase-drive-path) | 2026-12-09 | 5 | web | vitest 5: `Cannot read properties of undefined (reading 'config')` from `c:\…`, fine from `C:\…` | worked around (cause unconfirmed) | < 15 min |
+| [J-018](#j-018-at-5-invoice-density-combined-payments-stopped-matching) | 2026-12-08 | 5 | matcher | Stress set at 5× density: combined payments 72.7% (69 over the cap, 9 ambiguous), 71 false exceptions, 0 wrong matches | documented (fails safe) | 15–30 min |
 
 ## Session log
 
@@ -42,6 +46,7 @@
 | 2026-12-07 (3) | Week 2 complete: matching schema, pure matcher (stages 1–3, 9 exception kinds), runs API, `recon-eval`, CI eval job (DoD). Measured: 100% precision/recall on synthetic data (small, half-UTR, 100k); 100k run 6.31 s, ~95% of it writing matches. Pushed; CI green. Journal J-006 to J-008. | FK write cost (J-006, deferred); `now()` timestamp bug (J-007) | Week 3: many-to-one matching (stage 4), job runner, 1M benchmark; decide the FK question |
 | 2026-12-08 | Week 3 complete (commits `d2d73f9` … `9d6f052`): generator payout cycles and sweeps, Stage 4 many-to-one matching, background jobs with leases, exception workflow, matches and daily report, COPY import, 1M benchmark and checkpoint decisions 23–26. Measured at 1M: run 96.2 s → 11.9 s; imports 67.8 / 77.9 s → 39.0 / 42.1 s; accuracy 17,109 / 17,109. A harder eval found and fixed a real matcher defect (J-010). Kill test: takeover after the 60 s lease. Pushed; CI [run 48022895742](https://github.com/Rikacious/ledgerloop/actions/runs/48022895742) green. | The collation fix moved nothing end to end; `ON CONFLICT` was the real cost (J-011). Dropping the FKs broke the bench reset's cascade (J-012). | Week 4: the GST invoice extractor (agree the test-set approach and the LLM provider interface first) |
 | 2026-12-08 (2) | Week 4 steps 1–3 and half of step 4 (commits `5bb818a` … `12dd9de`, not pushed): synthetic GST invoice generator (5 layouts, JPEG scans, 6 problems at exact counts, truth JSONL); hand-written GST rules and paise parser with hypothesis tests; LLM extraction pipeline (provider interface, Anthropic provider with structured output, effort and fallbacks, evidence check, cache, rate limit, micro-USD cost, review decision); FastAPI service with `extractor` schema, duplicate-bill unique index, review queue, approve + outbox in one transaction, outbox sender. Decisions 27–31. Tests: 268 Python (14 against a real Postgres), no API key needed. | Answer-key bugs in the generator (J-013); anthropic 2.x uses `httpx2` (J-014). No `ANTHROPIC_API_KEY` on this machine yet: the paid eval (step 6) waits for it and for a spend approval. | Finish step 4: Dockerfile, compose `extractor` service on :8090, end-to-end check. Then step 5 (recon-engine `POST /payables`) and step 6 (eval). |
+| 2026-12-08 (3) – 2026-12-09 | Week 4 steps 4–5 and step 6 part 1; week 5 complete (commits `ddf6a91` … this commit). Extractor in compose; `POST/GET /payables`; payables generator, stage 5 payable matching and `payables-eval` (2,297 / 2,301 on three 1,000-payable sets, 0 wrong debits; 72.7% combined at 5× density, J-018); `invoice-eval` built and tested offline; `GET /summary`; React dashboard behind nginx; `scripts/demo.sh` (37 s, 24 s with `--reset`); DOCUMENTATION TODOs filled; Top 5 interview stories; CV bullets. Journal J-015 to J-018. Pushed up to `debc678`; CI green. | No API credentials: the paid invoice-eval run (week 4 DoD) can't start (J-016's error is what the SDK raises). vitest's drive-letter problem on Windows (J-017). | Week 4 DoD: sign in (`ant auth login` or `ANTHROPIC_API_KEY` in `.env`), then the free dry run, the approved $2 pilot, and the full-run estimate for approval |
 
 ---
 
@@ -670,6 +675,273 @@ Three clean 1M runs afterwards, each `attempts: 1` (11.1 / 11.9 / 13.1 s).
 **Lesson / interview takeaway**
 "Integrity by construction" has to cover every writer and every deleter, test scripts included. The job queue's retry also turned a crash into a slower success, which is what it is for, but it hid the cause behind a successful job. Read the attempt count, not just the final status.
 
+### J-013: The invoice generator's answer key had invoices with two problems
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 4
+- **Component:** datagen
+- **Severity:** major (a wrong answer key would make every extractor score wrong)
+- **Time spent:** 15–30 min
+
+**Context**
+Building `datagen-invoices`: GST invoices with exactly `--per-problem` of each of 6 injected rule violations, at most one per invoice, so each review flag has one cause. The test checks every invoice with an independent checker (`_broken_rules` in `tools/datagen/tests/test_invoices.py`).
+
+**Problem**
+The first test run failed three ways, one after another:
+- `AssertionError: assert 50 <= 49`: a clean invoice's round off was +0.50, outside the range my docstring claimed (−0.50 … +0.49). The docstring was wrong, not the code: half-up rounding sends .50 up, so the range is −0.49 … +0.50.
+- `assert {'duplicate_i...ng_tax_split'} == {'duplicate_invoice'}` (invoice_003): a duplicate also charged CGST + SGST on an inter-state supply. `assert (169978567 % 100) == 0`: a `line_sum_mismatch` grand total was no longer whole rupees.
+- After those fixes, `assert set() == {'duplicate_invoice'}` (invoice_010): an invoice labelled duplicate whose bill key appeared nowhere earlier.
+
+**Investigation**
+- Duplicate + wrong split: `_inject` copied the source's supplier and *then* compared `source.inter_state != inv.inter_state`. That compared the invoice with its own new supplier, so it was always equal, and the lines were never regenerated.
+- Whole rupees: the mismatch delta was random paise (`randrange(1_000, 500_000)`), added to both the taxable total and the grand total.
+- invoice_010: printing every invoice with number `000003` showed only one. Problems were assigned one at a time, and the second duplicate picked as its *target* the invoice the first duplicate had copied, rewriting its number.
+
+**Root cause**
+Order-dependent injection. Each problem was applied as it was assigned, so later choices could change invoices that earlier ones depended on. Two smaller slips came with it: a check made after the state it was meant to inspect had changed, and paise-level noise on a total that must be whole rupees.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Choose all problem invoices first, then inject; duplicates copy only invoices outside that set; invoice 0 never chosen | No injection can touch another's source; every duplicate always has a clean source | Needs `count ≥ 6 × per_problem + 1` (now an explicit error) |
+| Keep sequential injection and exclude "sources" from later picks | Small change | Easy to break again; the order still matters |
+| Let the checker tolerate extra problems | — | Defeats the point: one flag per cause |
+
+**Resolution**
+- Problem invoices are chosen up front.
+- The supply type is captured before the supplier changes.
+- The delta is whole rupees (`randrange(10, 5_000) * 100`).
+- The docstring states the round-off range correctly.
+- Asking for more problems than `count − 1` invoices can hold is an error. Before, `count=18, per_problem=3` silently dropped one, which the seed sweep exposed.
+
+Commit `5bb818a`.
+
+**Verification**
+- A sweep of 300 seeds × 2 configurations (600 datasets) found 0 invoices whose checked problems differ from their labels.
+- `test_flags_are_exact_for_any_seed` keeps 40 seeds, including the tightest configuration (every invoice but the first carries a problem), in the suite.
+- The extractor's GST rules then reproduced exactly the injected flags on 5 seeds × 50 invoices (`test_generated_invoices_get_exactly_their_injected_flags`).
+
+**Lesson / interview takeaway**
+An answer key needs its own tests, written independently of the generator. Here an independent checker over many seeds found three bugs in minutes that would otherwise have shown up later as "extractor errors". Make the selection step pure and complete before any mutation, so mutations can't interact.
+
+**AI assistance**
+Claude Code wrote the generator and the checker, and the checker caught Claude's own bugs. The developer chose to record it.
+
+### J-014: anthropic 2.x is built on httpx2, not httpx
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 4
+- **Component:** extractor
+- **Severity:** minor
+- **Time spent:** 15–30 min
+
+**Context**
+Testing how `AnthropicProvider` maps API errors (400/401/404/429/500, connection) to `ProviderError` kinds. The test builds the SDK's exception objects, which need an HTTP request/response.
+
+**Problem**
+```
+ImportError while importing test module '...\tests\test_extract.py'.
+E   ModuleNotFoundError: No module named 'httpx'
+```
+I had assumed the SDK depends on `httpx`, as 0.x versions did.
+
+**Investigation**
+- `uv pip list` showed `anthropic 2.18.0` and `httpx2 2.18.1`, with no `httpx`.
+- `uv.lock` lists anthropic's dependencies as `anyio, docstring-parser, httpx2, jiter, …`.
+- `anthropic/_exceptions.py` does `import httpx2`, and `APIConnectionError(*, request: httpx2.Request)`.
+
+**Root cause**
+The SDK's 2.x line ships its own HTTP client package, `httpx2`. Anything that constructs SDK exception objects has to use its types.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Build the test errors with `httpx2` | Exactly the SDK's own types | The tests import a transitive dependency |
+| Add `httpx` and hope the SDK accepts its objects | — | Different classes; wrong |
+| Mock the exceptions | No HTTP types at all | The `except` clauses wouldn't be exercised with real classes |
+
+**Resolution**
+The tests import `httpx2`, with a comment saying why. The service's own HTTP (the outbox sender, the test client) uses plain `httpx`, added as an explicit dependency in step 4. Commit `2410632`.
+
+**Verification**
+The 6 error-mapping cases pass with real SDK exception classes. 25 extraction tests pass.
+
+**Lesson / interview takeaway**
+Check the installed SDK, not memory. The same rule made me inspect `beta.messages.create`'s signature (`betas`, `fallbacks`, `output_config`) and the `usage.iterations` types before writing the provider.
+
+**AI assistance**
+Claude Code's assumption from older SDK versions; the fix came from reading the installed package.
+
+---
+
+### J-015: The outbox would have dropped every approved payable on a 404
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 4
+- **Component:** extractor
+- **Severity:** major (silent data loss, caught before it shipped)
+- **Time spent:** < 15 min
+
+**Context**
+Week 4 step 4: the first end-to-end check of the extractor in compose. An approved invoice writes an outbox row in the same transaction; a sender loop then delivers it to recon-engine's `POST /payables`. recon-engine had no `POST /payables` yet (that was step 5).
+
+**Problem**
+Every delivery got `404 Not Found`. The sender treated any 4xx as permanent, so it would have marked each approved payable `failed` for good. Nothing would retry it once the endpoint existed: the approval would be lost silently.
+
+**Investigation**
+- Read the sender's status handling: `4xx → failed`, `5xx / connection → retry`.
+- Asked which 4xx actually mean "this request can never succeed": 400 (malformed), 409 (a different payable already holds the bill key) and 422 (invalid). A 404 means the receiver isn't there *yet*, which is also what an older recon-engine returns during a rolling deploy. 401 and 429 are transient too.
+
+**Root cause**
+"4xx = client error = don't retry" is a rule of thumb for a client sending a fixed request to a stable API. Between two services deployed independently, a 404 is a deployment state, not a verdict on the request.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| An allow-list of permanent statuses (400, 409, 422); retry everything else | A new or unexpected status errs on the safe side (retry) | A truly broken request retries until the attempt cap |
+| A deny-list of retryable 4xx (404, 401, 429) | Fails fast on unknown 4xx | Any status not foreseen drops a payable |
+| Retry everything forever | Never loses a payable | A 409 conflict would retry forever and hide a real problem |
+
+**Resolution**
+`PERMANENT = frozenset({400, 409, 422})` in `outbox.py`; everything else retries with equal-jitter backoff. Commit `ddf6a91`. New test `test_outbox_retries_404_but_gives_up_on_409`.
+
+**Verification**
+In compose, the waiting row kept retrying the 404, survived an extractor restart (attempt 4 before, attempt 5 after), and was delivered with a `201` on attempt 10 once step 5's endpoint existed. recon-engine stored exactly one payable for it.
+
+**Lesson / interview takeaway**
+In an outbox, the failure classification is the design: list the statuses that are *permanently* wrong and retry the rest. Run the end-to-end check before the receiving side exists; that's exactly when this shows up.
+
+**AI assistance**
+Claude Code wrote the original 4xx rule and found it in the compose check it ran.
+
+### J-016: A missing API key gave a bare HTTP 500
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 4
+- **Component:** extractor
+- **Severity:** minor
+- **Time spent:** < 15 min
+
+**Context**
+The same compose check (J-015), first with no `ANTHROPIC_API_KEY` set. `AnthropicProvider` maps SDK errors to `ProviderError` kinds (`config`, `unavailable`, …), which the API turns into clear 4xx/5xx responses.
+
+**Problem**
+Uploading an invoice returned `500 Internal Server Error` with no body, and the log showed an unhandled exception. Reproduced offline today with the installed SDK:
+```
+TypeError: "Could not resolve authentication method. Expected one of api_key, auth_token, or credentials to be set. Or for the `Authorization` header to be explicitly omitted"
+```
+
+**Investigation**
+- The provider caught `anthropic.APIConnectionError`, `anthropic.APIStatusError` and `anthropic.AnthropicError`.
+- anthropic 2.18 resolves credentials lazily, when the request is built, and raises a plain `TypeError`, which isn't an `AnthropicError`, so it escaped every handler.
+
+**Root cause**
+An assumption that the SDK reports all its failures through its own exception hierarchy.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Catch `TypeError` whose message mentions "authentication method" and map it to `config` | Precise; any other `TypeError` (a real bug) still propagates | Depends on the message text |
+| Check for credentials at startup | Fails early | The SDK has several credential sources (key, token, `ant auth login` profile); re-implementing its lookup would drift |
+| Catch every `TypeError` | Simple | Hides programming errors |
+
+**Resolution**
+The first option, with a comment explaining it (`anthropic_provider.py`). The upload now returns `502` with `no API credentials: set ANTHROPIC_API_KEY or run ant auth login`. Commit `ddf6a91`, new test `test_missing_credentials_is_a_config_error`.
+
+**Verification**
+The new test passes with a real SDK client and no credentials.
+
+**Lesson / interview takeaway**
+Test the unconfigured path end to end. A library's error hierarchy isn't a promise that all its failures use it.
+
+**AI assistance**
+Claude Code found it in the compose check; the fix keeps the narrow match so real bugs still surface.
+
+### J-017: vitest failed every suite from a lowercase drive path
+
+- **Date:** 2026-12-09
+- **Build-plan week:** 5
+- **Component:** web
+- **Severity:** minor
+- **Time spent:** < 15 min
+
+**Context**
+The first `npx vitest run` of the new dashboard's money tests, from Git Bash in `c:\ledgerloop\web` (VS Code opens the workspace with a lowercase drive letter).
+
+**Problem**
+```
+FAIL  src/money.test.ts [ src/money.test.ts ]
+TypeError: Cannot read properties of undefined (reading 'config')
+ ❯ src/money.test.ts:4:1
+```
+No test ran. The error points at the first `describe`, as if the test runner wasn't initialised.
+
+**Investigation**
+- `npm ls` showed one copy each of vitest 5.1.2 and vite 8.4.2, so not a duplicate install.
+- vitest's banner printed the root as `C:/ledgerloop/web` (uppercase), while the shell's directory was `c:\ledgerloop\web`.
+- The same command from PowerShell in `C:\ledgerloop\web` ran all 13 tests.
+
+**Root cause**
+Not confirmed. The likely cause is that the two spellings of the path load vitest's runner module twice, so `describe` talks to an instance that was never set up. The evidence is only that the drive letter's case is the one difference between failing and passing.
+
+**Resolution**
+Run vitest from the uppercase path. CI (Linux) is unaffected. Documented in DOCUMENTATION §10.
+
+**Verification**
+13 / 13 tests pass from `C:\ledgerloop\web`; the CI job `web` runs them on Linux.
+
+**Lesson / interview takeaway**
+When a test framework fails before any test runs, suspect the environment before the code. Compare the paths the tool prints with the ones you gave it.
+
+**AI assistance**
+Claude Code spotted the case difference in the banner and confirmed it with one re-run.
+
+### J-018: At 5× invoice density, combined payments stopped matching
+
+- **Date:** 2026-12-08
+- **Build-plan week:** 5
+- **Component:** matcher
+- **Severity:** moderate (a scale limit; fails safe)
+- **Time spent:** 15–30 min
+
+**Context**
+Week 5 step 5: measuring payable matching with `payables-eval`. Three 1,000-payable sets scored 2,297 / 2,301. A stress set was added: 5,000 payables, about 5 invoices per supplier per day over 90 days, five times the default density.
+
+**Problem**
+Combined payments (one debit paying several invoices) fell to **435 / 598 (72.7%)**. The 163 unmatched payables then caused **17 false `overdue_payable`** and **54 false `unexplained_debit`** exceptions. The reference, amount and TDS rules stayed at 100% (1,659 / 874 / 690), and no payable was matched to a wrong debit.
+
+**Investigation**
+- Split the misses by cause: **69** combined debits had more than 30 open payables of their supplier inside the 120-day window, so the subset search was skipped (the cap); **9** more had more than one subset summing to the debit (ambiguous).
+- The false exceptions are knock-on effects of those 78 debits: the unpaid members age past 45 days (overdue), and the debits themselves are unexplained.
+
+**Root cause**
+The combined rule searches every open payable of the supplier. Its cost (meet-in-the-middle, 2^(n/2) per side) is why it's capped at 30, and with many invoices the candidate set both exceeds the cap and admits more coincidental sums.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Raise the cap (say to 40) | Small change | Each extra 2 candidates doubles the work; ambiguity grows with n anyway |
+| Narrow candidates to invoices dated shortly before the debit | Smaller n, fewer coincidences | A new parameter to tune; misses late payments of old bills |
+| Use remittance advice (the supplier's list of invoices paid) | Exact | Needs a new input the project doesn't have |
+| Leave it and document | No risk of wrong matches | Reviewers see more exceptions at high density |
+
+**Resolution**
+Not changed in code. It **fails safe**: more exceptions for a person, never a payment booked against the wrong invoice. Documented with the measurements in DOCUMENTATION §13 and §16, which name narrowing and remittance advice as the fixes.
+
+**Verification**
+The numbers come from `payables-eval` on the stress set (seed 7, ×5 density; M1, 2026-12-08; DOCUMENTATION §13).
+
+**Lesson / interview takeaway**
+Build a test set designed to break the algorithm, not just to confirm it. An exact search with a cap degrades by refusing to answer, which is the right failure mode for money.
+
+**AI assistance**
+Claude Code built the stress set and split the misses by cause. The fix is left open (§16): narrowing the candidates is the developer's call once there is real data to tune it on.
+
 ## Week reviews
 
 <!--
@@ -782,107 +1054,30 @@ WEEK REVIEW TEMPLATE
   - profile the exact production statement before choosing a fix;
   - when dropping a foreign key, search for every path that relied on its cascade, scripts included.
 
+### Week 5 review (2026-12-08 – 2026-12-09)
+- **Planned:** match approved payables against bank debits, reusing the matcher; a minimal React dashboard (match rate, open exceptions by kind and ₹, invoice review queue); finalise both reports, a README demo GIF and CV bullets.
+- **Done:** 10 commits (`b5b89ef` … this commit):
+  - payable matching as stage 5 of the run (decisions 32–35): a payables generator with a second bank account, `taxable_paise` for TDS, the rule cascade (reference, amount, TDS, combined) and four exception kinds, `payables-eval`;
+  - `GET /summary` (decision 36), the dashboard behind an nginx same-origin proxy (decision 37), `scripts/demo.sh`;
+  - DOCUMENTATION: §1, §2, §4, §5, §7.10, §7.11, §10 demo, §15, §16; no TODO left for a built feature;
+  - the Top 5 interview stories, `docs/CV_BULLETS.md`.
 
-### J-013: The invoice generator's answer key had invoices with two problems
-
-- **Date:** 2026-12-08
-- **Build-plan week:** 4
-- **Component:** datagen
-- **Severity:** major (a wrong answer key would make every extractor score wrong)
-- **Time spent:** 15–30 min
-
-**Context**
-Building `datagen-invoices`: GST invoices with exactly `--per-problem` of each of 6 injected rule violations, at most one per invoice, so each review flag has one cause. The test checks every invoice with an independent checker (`_broken_rules` in `tools/datagen/tests/test_invoices.py`).
-
-**Problem**
-The first test run failed three ways, one after another:
-- `AssertionError: assert 50 <= 49`: a clean invoice's round off was +0.50, outside the range my docstring claimed (−0.50 … +0.49). The docstring was wrong, not the code: half-up rounding sends .50 up, so the range is −0.49 … +0.50.
-- `assert {'duplicate_i...ng_tax_split'} == {'duplicate_invoice'}` (invoice_003): a duplicate also charged CGST + SGST on an inter-state supply. `assert (169978567 % 100) == 0`: a `line_sum_mismatch` grand total was no longer whole rupees.
-- After those fixes, `assert set() == {'duplicate_invoice'}` (invoice_010): an invoice labelled duplicate whose bill key appeared nowhere earlier.
-
-**Investigation**
-- Duplicate + wrong split: `_inject` copied the source's supplier and *then* compared `source.inter_state != inv.inter_state`. That compared the invoice with its own new supplier, so it was always equal, and the lines were never regenerated.
-- Whole rupees: the mismatch delta was random paise (`randrange(1_000, 500_000)`), added to both the taxable total and the grand total.
-- invoice_010: printing every invoice with number `000003` showed only one. Problems were assigned one at a time, and the second duplicate picked as its *target* the invoice the first duplicate had copied, rewriting its number.
-
-**Root cause**
-Order-dependent injection. Each problem was applied as it was assigned, so later choices could change invoices that earlier ones depended on. Two smaller slips came with it: a check made after the state it was meant to inspect had changed, and paise-level noise on a total that must be whole rupees.
-
-**Options considered**
-
-| Option | Pros | Cons |
-|---|---|---|
-| Choose all problem invoices first, then inject; duplicates copy only invoices outside that set; invoice 0 never chosen | No injection can touch another's source; every duplicate always has a clean source | Needs `count ≥ 6 × per_problem + 1` (now an explicit error) |
-| Keep sequential injection and exclude "sources" from later picks | Small change | Easy to break again; the order still matters |
-| Let the checker tolerate extra problems | — | Defeats the point: one flag per cause |
-
-**Resolution**
-- Problem invoices are chosen up front.
-- The supply type is captured before the supplier changes.
-- The delta is whole rupees (`randrange(10, 5_000) * 100`).
-- The docstring states the round-off range correctly.
-- Asking for more problems than `count − 1` invoices can hold is an error. Before, `count=18, per_problem=3` silently dropped one, which the seed sweep exposed.
-
-Commit `5bb818a`.
-
-**Verification**
-- A sweep of 300 seeds × 2 configurations (600 datasets) found 0 invoices whose checked problems differ from their labels.
-- `test_flags_are_exact_for_any_seed` keeps 40 seeds, including the tightest configuration (every invoice but the first carries a problem), in the suite.
-- The extractor's GST rules then reproduced exactly the injected flags on 5 seeds × 50 invoices (`test_generated_invoices_get_exactly_their_injected_flags`).
-
-**Lesson / interview takeaway**
-An answer key needs its own tests, written independently of the generator. Here an independent checker over many seeds found three bugs in minutes that would otherwise have shown up later as "extractor errors". Make the selection step pure and complete before any mutation, so mutations can't interact.
-
-**AI assistance**
-Claude Code wrote the generator and the checker, and the checker caught Claude's own bugs. The developer chose to record it.
-
-### J-014: anthropic 2.x is built on httpx2, not httpx
-
-- **Date:** 2026-12-08
-- **Build-plan week:** 4
-- **Component:** extractor
-- **Severity:** minor
-- **Time spent:** 15–30 min
-
-**Context**
-Testing how `AnthropicProvider` maps API errors (400/401/404/429/500, connection) to `ProviderError` kinds. The test builds the SDK's exception objects, which need an HTTP request/response.
-
-**Problem**
-```
-ImportError while importing test module '...\tests\test_extract.py'.
-E   ModuleNotFoundError: No module named 'httpx'
-```
-I had assumed the SDK depends on `httpx`, as 0.x versions did.
-
-**Investigation**
-- `uv pip list` showed `anthropic 2.18.0` and `httpx2 2.18.1`, with no `httpx`.
-- `uv.lock` lists anthropic's dependencies as `anyio, docstring-parser, httpx2, jiter, …`.
-- `anthropic/_exceptions.py` does `import httpx2`, and `APIConnectionError(*, request: httpx2.Request)`.
-
-**Root cause**
-The SDK's 2.x line ships its own HTTP client package, `httpx2`. Anything that constructs SDK exception objects has to use its types.
-
-**Options considered**
-
-| Option | Pros | Cons |
-|---|---|---|
-| Build the test errors with `httpx2` | Exactly the SDK's own types | The tests import a transitive dependency |
-| Add `httpx` and hope the SDK accepts its objects | — | Different classes; wrong |
-| Mock the exceptions | No HTTP types at all | The `except` clauses wouldn't be exercised with real classes |
-
-**Resolution**
-The tests import `httpx2`, with a comment saying why. The service's own HTTP (the outbox sender, the test client) uses plain `httpx`, added as an explicit dependency in step 4. Commit `2410632`.
-
-**Verification**
-The 6 error-mapping cases pass with real SDK exception classes. 25 extraction tests pass.
-
-**Lesson / interview takeaway**
-Check the installed SDK, not memory. The same rule made me inspect `beta.messages.create`'s signature (`betas`, `fallbacks`, `output_config`) and the `usage.iterations` types before writing the provider.
-
-**AI assistance**
-Claude Code's assumption from older SDK versions; the fix came from reading the installed package.
-
----
+  DoD:
+  - **one-command demo: met.** `bash scripts/demo.sh` on a fresh volume, 37 s (24 s with `--reset`), identical results both times;
+  - **no TODOs for built features: met.** The one left (§12) is for the paid invoice-eval run, which isn't done;
+  - **Top 5 interview stories: met.**
+- **Slipped (and why):**
+  - **the README GIF:** a static screenshot (`docs/img/dashboard.png`, taken with headless Edge) is in the README instead. A GIF needs a screen recording, which the developer has to make;
+  - **week 4's DoD is still open:** the invoice extraction accuracy report needs API credentials and a spend approval. Week 5 was done first at the developer's request.
+- **Metrics snapshot** (M1):
+  - payable matching: 2,297 / 2,301 on three 1,000-payable sets, 0 wrong debits, 240 / 240 exceptions; 159–162 ms per run;
+  - stress (5,000 payables, 5× density): combined 72.7%, 0 wrong debits, 71 false exceptions;
+  - demo: orders 4,976 / 5,000, batches 35 / 35, payables 93 / 122; 109 open exceptions (₹44,52,367.24); 12 of 30 invoices in review, exactly the injected problems;
+  - tests: 130 Rust, 300 Python, 13 web.
+- **Biggest problem this week:** [J-018](#j-018-at-5-invoice-density-combined-payments-stopped-matching). The exact subset-sum stops answering at high invoice density. It fails safe, but a real ledger with many small invoices per supplier would need narrower candidates or remittance advice.
+- **What I'd do differently:**
+  - build the stress dataset at the same time as the normal one, not after the results looked good;
+  - give the dashboard's panels component tests; today only the money formatting is tested automatically.
 
 ## Top 5 interview stories
 
@@ -890,8 +1085,8 @@ Claude Code's assumption from older SDK versions; the fix came from reading the 
 
 | # | Journal entry | Situation | Task | Action | Result (measured) |
 |---|---|---|---|---|---|
-| 1 | | | | | |
-| 2 | | | | | |
-| 3 | | | | | |
-| 4 | | | | | |
-| 5 | | | | | |
+| 1 | [J-006](#j-006-foreign-keys-made-writing-a-runs-matches-30-times-slower), [J-011](#j-011-collate-c-changed-nothing-end-to-end-on-conflict-was-the-real-cost) | A reconciliation of 1M orders took 96.2 s; imports of 1M rows took 67.8 / 77.9 s | Make both fast enough for a month of a busy seller, without losing correctness | Timed each phase: the matcher took ~3 s, writing took 89.4 s. `EXPLAIN ANALYZE` on the exact statements: FK triggers (~20 µs per row per FK) and `ON CONFLICT`'s speculative insertion. A first fix (`COLLATE "C"`) moved nothing end to end, so I measured again rather than stacking guesses. Dropped the FKs on the match table (decision 23) and replaced `ON CONFLICT` with an anti-join under an advisory lock (decision 25), proven by a concurrency test that fails without the lock | Run **96.2 s → 11.9 s** (write 89.4 → 5.2–5.9 s); imports **39.0 / 42.1 s**; accuracy unchanged at 17,109 / 17,109 |
+| 2 | [J-010](#j-010-a-sweep-member-hid-a-batch-mismatch-from-the-tolerance-pass) | The eval was at 100% on the default data | Make the eval harder than planned (sweeps paying several batches) to find what it was hiding | A sweep-heavy dataset dropped `batch_mismatch` to 16 / 18. Traced both misses to the pass order: the approximate tolerance pass ran before the exact many-to-one pass, so a batch that an exact sum would claim still made a short payment ambiguous. Moved the exact pass first (decision 22) and wrote a unit test from the real amounts, checked to fail on the old order | **121 / 121** exceptions and **139 / 139** groupings on the sweep set; other datasets unchanged |
+| 3 | [J-015](#j-015-the-outbox-would-have-dropped-every-approved-payable-on-a-404) | Approved invoices go from the extractor to recon-engine through a transactional outbox | Run the first end-to-end check in compose before the receiving endpoint existed | Every delivery got a 404, and the sender treated any 4xx as final, so every approved payable would have been dropped silently. Replaced it with an allow-list of permanent statuses (400, 409, 422) and retry with jittered backoff for everything else | The waiting row survived a restart and was delivered on **attempt 10**, exactly once; a test covers 404 (retry) vs 409 (give up) |
+| 4 | [J-018](#j-018-at-5-invoice-density-combined-payments-stopped-matching) | Payable matching scored 2,297 / 2,301 on three normal datasets | Find where the exact subset-sum for combined payments breaks | Built a stress set at 5× invoice density and split the misses by cause: 69 debits over the 30-candidate cap, 9 ambiguous. Kept the cap and the refusal to guess, and documented the limit and the fixes (narrower candidates, remittance advice) | Combined **72.7%**, 71 extra exceptions for a reviewer, and **0 payments matched to a wrong invoice** |
+| 5 | [J-007](#j-007-finished_at-recorded-when-the-write-started-not-when-it-ended) | A run's `finished_at` was 135 ms after `started_at`, but the run took 6.7 s | Make run timestamps trustworthy for benchmarks and job monitoring | Compared the timestamps with the server's `elapsed_ms` and curl's time. Found that `now()` in Postgres is the transaction's start time, so it recorded when the write began. Switched to `clock_timestamp()` in both the success and failure paths | `finished_at − started_at` = **6.34 s**, consistent with `elapsed_ms` 6,566 |
