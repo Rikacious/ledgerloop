@@ -159,7 +159,7 @@ The API waits for Postgres to be healthy (compose `service_healthy`), applies th
 | Database | PostgreSQL 16 (Docker) | `COPY` for bulk load, `FOR UPDATE SKIP LOCKED` for the job queue, transactional DDL for migrations. |
 | Background jobs | A Postgres `jobs` table, claimed with `FOR UPDATE SKIP LOCKED`, leases and heartbeats (§7.6) | No extra infrastructure: the queue is transactional with the data it works on. Redis or a broker would add a service and a second source of truth for a few jobs a day. |
 | Extractor service | Python 3.11, FastAPI, pydantic v2, psycopg 3, pypdf | The LLM SDKs and PDF tooling are best in Python; pydantic gives the structured-output schema and validation in one place. Its own schema in the same Postgres (decision 30). |
-| LLM provider | Anthropic API, `claude-opus-5-5` by default, behind a `Provider` interface; JSON-schema structured output (§7.7) | Vision and structured output in one call. The interface keeps the pipeline testable offline (`FakeProvider`) and the model swappable; the default is to be revisited with measured accuracy and cost (decision 28). |
+| LLM provider | Anthropic API, `claude-opus-5-5` by default, behind a `Provider` interface; JSON-schema structured output (§7.7) | Vision and structured output in one call. The interface keeps the pipeline testable offline (`FakeProvider`) and the model swappable; the default is to be revisited with measured accuracy and cost (decision 28). With no API budget, accuracy is measured with a local model through Ollama (decision 38, §13). |
 | Dashboard | React 19 + TypeScript + Vite, plain CSS; nginx in the container (§7.11) | Small and standard; no UI or chart library to learn or explain for three panels. nginx gives one origin, so no CORS (decision 37). |
 | Property testing | proptest (Rust) | Generates random inputs and shrinks failures to a minimal case; used for the money round trip and the matcher's invariants. |
 | Python tooling | uv workspace (one `uv.lock`), ruff, pytest | One fast tool for environments, locking and running; one lockfile for all Python packages. |
@@ -1292,6 +1292,8 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 
 **Benchmark imports:** `API=http://localhost:8082 DB=ledgerloop_bench DIR=data/bench-100k RUNS=3 bash scripts/bench_import.sh`. It truncates `DB` before every run (it refuses `ledgerloop`), so point a separate API at a scratch database first, e.g. `docker run -d --network ledgerloop_default -e DATABASE_URL=postgres://ledgerloop:ledgerloop@db:5432/ledgerloop_bench -e ROLE=api -p 8082:8080 ledgerloop/recon-engine`.
 
+**Local extraction model (Ollama).** Install Ollama, then `ollama pull qwen2.5vl:7b` (5.7 GB) and set `LLM_PROVIDER=ollama` (decision 38). On M1, Ollama 0.40.21's default CUDA 13 runner crashed loading the model (`llama-server process has terminated: exit status 0xc0000409 … CUDA error: shared object initialization failed`). Starting the server as `OLLAMA_LLM_LIBRARY=cuda_v12 ollama serve` works: about half the model runs on the 6 GB GPU and half on the CPU. Keep the machine awake during a long run: a sleep stalls the current call (§13).
+
 **Add a migration:** `cd services/recon-engine && sqlx migrate add <name>`. The new file is picked up on the next build (`build.rs`) and applied at the next startup.
 
 ## 11. Testing strategy
@@ -1340,8 +1342,6 @@ To keep a benchmark database intact, point a second API at its own database, e.g
   - *python:* Postgres 16 service container (for the extractor's service tests); `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
 
 ## 12. Evaluation methodology
-
-<!-- TODO (week 4, step 6): invoice extraction results go to §13 once the paid run is approved and done. -->
 
 **Reconciliation accuracy** (`tools/eval`, run as `uv run recon-eval`). It scores a run's exceptions against the generator's `ground_truth.csv`, reading the exceptions through the API (decision 15).
 
@@ -1602,6 +1602,13 @@ uv run invoice-eval score --set data/invoice-eval --raw raw-opus.jsonl --raw ...
   - A `config` error (key, model, request) stops the run. An `unavailable` file is recorded and retried by `--resume`.
 - **`score`** reads only the raw files, so re-scoring never costs anything and gives the same report each time (tested).
 
+**Free providers** (decision 38). `--provider ollama` or `--provider gemini` runs the same pipeline on a local model or Gemini's free tier. No budget or `--max-usd` is needed, and every call costs 0. The model defaults per provider (`qwen2.5vl:7b`, `gemini-3.5-flash-lite`), and Ollama runs one file at a time by default (`--concurrency 1`), because a single local GPU gains nothing from parallel calls. Gemini is for this synthetic set only (`--gemini-tier paid` is refused).
+
+```sh
+uv run invoice-eval run --set data/invoice-eval --provider ollama \
+    --raw data/invoice-eval/raw-ollama-qwen2.5vl-7b.jsonl [--resume]
+```
+
 **What is scored**, per field, overall, and separately for PDFs and scans:
 
 | Field | Compared as |
@@ -1788,6 +1795,35 @@ The reference, amount and TDS rules were 100% correct on every dataset: 1,659 / 
 
 Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payable` (members old enough to be due) and 54 false `unexplained_debit` (the combined debits themselves). It **fails safe**: a reviewer gets more exceptions, and no payment is booked against the wrong invoice. Narrowing the candidates would fix it, for example to the open invoices dated shortly before the debit, or by using remittance advice (§16).
 
+**Invoice extraction, week 4** (2026-12-09, machine M1). The paid Claude run was replaced by a **local model** (decision 38), so these numbers describe that model, not Claude. Claude's accuracy is unmeasured.
+- **Model:** `qwen2.5vl:7b` (Q4_K_M) through Ollama 0.40.21, CUDA 12 runner, 15 of 29 layers on the RTX 4050 Laptop (6 GB) and the rest on the CPU. Temperature 0, seed 0, `num_ctx` 16,384. PDFs sent as text layer plus page images at 110 dpi.
+- **Dataset:** the held-out set of §12.5. Seed 2027, 60 invoices (55 PDFs, 5 scans), 18 injected problems. Simulated.
+- **Commands:** `uv run invoice-eval run --set data/invoice-eval --provider ollama --raw data/invoice-eval/raw-ollama-qwen2.5vl-7b.jsonl` (one file at a time), then `uv run invoice-eval score --set data/invoice-eval --raw data/invoice-eval/raw-ollama-qwen2.5vl-7b.jsonl`.
+- **One file re-run:** the laptop slept from 16:58 to 18:30 IST while `invoice_039.pdf` was in progress, and its latency read 5,644 s. Its line was deleted and the file re-run with `--resume`. It took 144 s and gave an identical extraction. The run's wall time (254 min) includes the sleep, so it isn't quoted as throughput.
+
+| Metric | Value |
+|---|---|
+| Field accuracy, all fields | **88.5%** (4,575 / 5,172): PDFs 88.4% (4,294 / 4,855), scans 88.6% (281 / 317) |
+| Key fields | 80.7% (2,503 / 3,100) |
+| Fields at 100% | supplier and buyer names, buyer GSTIN, invoice number, place of supply, taxable total, round off, grand total; every line field except the tax heads (488 lines, none missing) |
+| `invoice_date` | **26.7%** (16 / 60) |
+| CGST / SGST totals | 55.0% (33 / 60) / 60.0% (36 / 60); line CGST and SGST 49.2% (240 / 488) each |
+| IGST total; supplier GSTIN | 96.7% (58 / 60); 98.3% (59 / 60, the miss is a scan) |
+| Review rate | 95.0% (57 / 60). Flags: precision 94.7%, recall 100% (54 / 54 that needed review) |
+| **Slip-through** | **0** (and 0 with a wrong key field) |
+| Calibration | high: 5,148 fields, 88.4%; medium: 13, 100%; low: 11, 81.8% |
+| Review reasons | `unreadable_value` 44, `low_confidence` 24, `rule_failed` 23, `evidence_not_found` 20 |
+| Latency per invoice | p50 **113.1 s**, p95 **400.4 s** |
+| Tokens per invoice | 3,024 in, 1,628 out (averages) |
+| Cost | **₹0.00** ($0). Electricity and hardware are not counted |
+| Failures | 0 refused, 0 truncated, 0 invalid output, 0 unavailable |
+
+**What the misses are.** A script compared the raw extractions with the answer key:
+- **Dates:** all 44 wrong dates are the **right date, copied in its printed format** (`02/11/2026`, `07.11.2026`, `02 Nov 2026`), although the prompt asks for YYYY-MM-DD. None is a different date. The pipeline doesn't guess what such a string means, so each was `unreadable_value` and went to review.
+- **CGST and SGST:** every miss is on an **inter-state** invoice (44 of the 60), which prints only IGST. The model filled the CGST and SGST columns anyway, on 245 lines with the IGST amount itself. All 141 intra-state lines are right.
+
+**What it means.** The review design held: no invoice with a wrong field was marked ready to approve. But 54 of the 60 invoices had a wrong field or an injected problem, so 95% went to a person, and this model automates almost nothing as it stands. Both error patterns are systematic, and a deterministic step could fix them: parse the common Indian date formats as day-first, and treat a tax head the invoice doesn't print as 0. They were not fixed here, because tuning on the held-out set would make it no longer held out; a fix needs a fresh test seed (§16). Latency is about 2 minutes per invoice with half the model on the CPU: fine for a nightly batch, too slow for an interactive upload.
+
 ## 14. Design decisions
 
 | # | Decision | Alternatives considered | Why | Date |
@@ -1854,6 +1890,7 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 - **Scope:** CSV files only (no live gateway or bank APIs); one gateway format and one bank format; a single tenant (no merchants, users or permissions); no authentication on either API.
 - **The dashboard is read-only and its panels have no automated tests** (§7.11); it shows the latest run only, with no history or drill-down to individual exceptions.
 - **Next steps:** live gateway and bank feeds; authentication and per-merchant data; a double-entry ledger with export to Tally or Zoho Books; real (masked) invoices in the eval; marketplace settlements (Amazon, Flipkart).
+- **Extraction is measured on a local 7B model only** (decision 38, §13): 88.5% of fields, with two systematic errors (dates copied in their printed format; CGST and SGST filled on inter-state invoices) that send 95% of invoices to review. Next: a deterministic normalisation step for both, validated on a new test seed, and a Claude run when there is a budget.
 - **The invoice test set is synthetic only** (decision 27): no real invoice has been through the extractor. Real invoices have handwriting, stamps, logos, multi-column templates and poor photos that the generator's 5 layouts and simulated scans don't cover.
 - **GST rates are not checked against HSN codes or the date's slab structure** (§7.8): an invoice charging 12% on an item that has been at 5% since the September 2025 rate changes passes, as long as its arithmetic is right. The generator itself still uses the older 12% and 28% slabs.
 - **Payable matching** (§7.10):

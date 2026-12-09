@@ -36,6 +36,7 @@
 | [J-016](#j-016-a-missing-api-key-gave-a-bare-http-500) | 2026-12-08 | 4 | extractor | No API key: anthropic 2.18 raises a plain `TypeError`, which escaped the error mapping as a bare 500; now a `config` error (502) | resolved | < 15 min |
 | [J-017](#j-017-vitest-failed-every-suite-from-a-lowercase-drive-path) | 2026-12-09 | 5 | web | vitest 5: `Cannot read properties of undefined (reading 'config')` from `c:\…`, fine from `C:\…` | worked around (cause unconfirmed) | < 15 min |
 | [J-018](#j-018-at-5-invoice-density-combined-payments-stopped-matching) | 2026-12-08 | 5 | matcher | Stress set at 5× density: combined payments 72.7% (69 over the cap, 9 ambiguous), 71 false exceptions, 0 wrong matches | documented (fails safe) | 15–30 min |
+| [J-019](#j-019-no-api-budget-the-extraction-eval-moved-to-a-local-model) | 2026-12-09 | 4 | extractor | No budget for any paid API: the week 4 accuracy report couldn't run on Claude; added Ollama and Gemini free-tier providers and measured a local 7B model | resolved (decision 38) | 30–60 min |
 
 ## Session log
 
@@ -47,6 +48,7 @@
 | 2026-12-08 | Week 3 complete (commits `d2d73f9` … `9d6f052`): generator payout cycles and sweeps, Stage 4 many-to-one matching, background jobs with leases, exception workflow, matches and daily report, COPY import, 1M benchmark and checkpoint decisions 23–26. Measured at 1M: run 96.2 s → 11.9 s; imports 67.8 / 77.9 s → 39.0 / 42.1 s; accuracy 17,109 / 17,109. A harder eval found and fixed a real matcher defect (J-010). Kill test: takeover after the 60 s lease. Pushed; CI [run 48022895742](https://github.com/Rikacious/ledgerloop/actions/runs/48022895742) green. | The collation fix moved nothing end to end; `ON CONFLICT` was the real cost (J-011). Dropping the FKs broke the bench reset's cascade (J-012). | Week 4: the GST invoice extractor (agree the test-set approach and the LLM provider interface first) |
 | 2026-12-08 (2) | Week 4 steps 1–3 and half of step 4 (commits `5bb818a` … `12dd9de`, not pushed): synthetic GST invoice generator (5 layouts, JPEG scans, 6 problems at exact counts, truth JSONL); hand-written GST rules and paise parser with hypothesis tests; LLM extraction pipeline (provider interface, Anthropic provider with structured output, effort and fallbacks, evidence check, cache, rate limit, micro-USD cost, review decision); FastAPI service with `extractor` schema, duplicate-bill unique index, review queue, approve + outbox in one transaction, outbox sender. Decisions 27–31. Tests: 268 Python (14 against a real Postgres), no API key needed. | Answer-key bugs in the generator (J-013); anthropic 2.x uses `httpx2` (J-014). No `ANTHROPIC_API_KEY` on this machine yet: the paid eval (step 6) waits for it and for a spend approval. | Finish step 4: Dockerfile, compose `extractor` service on :8090, end-to-end check. Then step 5 (recon-engine `POST /payables`) and step 6 (eval). |
 | 2026-12-08 (3) – 2026-12-09 | Week 4 steps 4–5 and step 6 part 1; week 5 complete (commits `ddf6a91` … this commit). Extractor in compose; `POST/GET /payables`; payables generator, stage 5 payable matching and `payables-eval` (2,297 / 2,301 on three 1,000-payable sets, 0 wrong debits; 72.7% combined at 5× density, J-018); `invoice-eval` built and tested offline; `GET /summary`; React dashboard behind nginx; `scripts/demo.sh` (37 s, 24 s with `--reset`); DOCUMENTATION TODOs filled; Top 5 interview stories; CV bullets. Journal J-015 to J-018. Pushed up to `debc678`; CI green. | No API credentials: the paid invoice-eval run (week 4 DoD) can't start (J-016's error is what the SDK raises). vitest's drive-letter problem on Windows (J-017). | Week 4 DoD: sign in (`ant auth login` or `ANTHROPIC_API_KEY` in `.env`), then the free dry run, the approved $2 pilot, and the full-run estimate for approval |
+| 2026-12-09 (2) | Week 4 DoD met with a local model (commit `96354ab` and this session-end commit, not pushed). No API budget (J-019): Ollama provider (`qwen2.5vl:7b`, JSON-schema output, temperature 0, text layer + page images) and a Gemini free-tier provider for synthetic data only, behind the existing interface (decision 38). Full held-out run, 60 invoices: 88.5% of fields, review rate 95%, slip-through 0, p50 113 s, ₹0. Both systematic errors (printed date formats, CGST/SGST filled on inter-state invoices) were caught by review. | Ollama's CUDA 13 runner crashed on this GPU (worked around with `OLLAMA_LLM_LIBRARY=cuda_v12`, §10). The laptop slept for 92 min mid-run; that invoice was re-run. | The build plan is complete. Next: a deterministic date and tax-head normalisation step validated on a new seed, real masked invoices, the README GIF |
 
 ---
 
@@ -942,6 +944,64 @@ Build a test set designed to break the algorithm, not just to confirm it. An exa
 **AI assistance**
 Claude Code built the stress set and split the misses by cause. The fix is left open (§16): narrowing the candidates is the developer's call once there is real data to tune it on.
 
+### J-019: No API budget: the extraction eval moved to a local model
+
+- **Date:** 2026-12-09
+- **Build-plan week:** 4
+- **Component:** extractor
+- **Severity:** major (blocked the week 4 Definition of Done)
+- **Time spent:** 30–60 min
+
+**Context**
+Week 4's Definition of Done is an accuracy report for invoice extraction: field accuracy, % sent to review, cost and latency per invoice. The plan (§12.5) was a paid Claude run: a free token-count dry run, a $2 pilot, then the full set after a spend approval.
+
+**Problem**
+The developer can't pay for any API. With no credentials, `invoice-eval run` stops at the first call with a `config` error (the missing-key path of J-016), so the report could not be produced at all.
+
+**Investigation**
+- The pipeline only talks to the model through the `Provider` interface (decision 28). Validation, the evidence check, the review decision, cost accounting and `invoice-eval` itself don't know which model they call. So the question was only which free model to put behind it.
+- Ollama's API reference: `POST /api/chat` takes a JSON schema in `format` and constrains decoding to it, but it takes images, not PDFs.
+- Gemini's free tier: its terms say prompts may be used to improve Google's products. Fine for synthetic invoices, not for real ones.
+- The GPU has 6 GB. `qwen2.5vl:7b` (5.7 GB at Q4_K_M) doesn't fit with a 16k context, so Ollama put about half on the CPU.
+- A 2-invoice smoke test: 78 / 80 fields. Both misses were the invoice date returned as printed (`02/11/2026`), and the pipeline sent both to review.
+
+**Root cause**
+A budget constraint, not a bug: the measurement plan assumed a paid API.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Wait for credits | Measures the model the service defaults to | Week 4's DoD blocked indefinitely |
+| Local model through Ollama (`qwen2.5vl:7b`) | ₹0; no key; invoices never leave the machine | Much smaller model; ~2 min per invoice on this laptop |
+| Gemini free tier | A larger model, ₹0 | Prompts may be used by Google: synthetic data only; rate limits |
+| The existing fake provider | Free, already built | Reads the answer key: measures nothing |
+
+**Resolution**
+Ollama for the measurement, with Gemini built but not run (it needs a free key). Decision 38, commit `96354ab`:
+- `OllamaProvider`: the same system prompt and JSON schema, temperature 0, seed 0; a PDF goes as its text layer plus each page as a PNG (pypdfium2).
+- `GeminiProvider` (google-genai), free tier only; `invoice-eval` refuses the paid tier.
+- `make_provider` chooses from `LLM_PROVIDER`; `ollama/` and `gemini-free/` models cost 0.
+- No change to the pipeline, the rules, the review decision or the scorer. The prompt was not tuned on the held-out set after the smoke test showed the date problem.
+
+**Verification**
+The full held-out set (seed 2027, 60 invoices; M1; DOCUMENTATION §13):
+- **88.5%** of fields (4,575 / 5,172); key fields 80.7%;
+- review rate 95.0%, recall 100%, **slip-through 0**;
+- p50 113.1 s, p95 400.4 s per invoice; **₹0**; 0 refused, truncated or invalid.
+
+Two systematic errors account for most misses:
+- all 44 wrong dates are the right date in its printed format;
+- on inter-state invoices the model filled CGST and SGST, which aren't printed, 245 lines with the IGST amount.
+
+The review rules caught both.
+
+**Lesson / interview takeaway**
+Putting the LLM behind an interface turned a budget problem into a one-file addition. And the review layer is what made a weaker model safe: 11.5% of its fields were wrong, but no wrong invoice was marked ready to approve.
+
+**AI assistance**
+Claude Code checked Ollama's and Gemini's APIs against their docs and SDK, built both providers and ran the eval. The developer chose the model and the PDF input mode, and asked for Gemini as well.
+
 ## Week reviews
 
 <!--
@@ -1053,6 +1113,28 @@ WEEK REVIEW TEMPLATE
 - **What I'd do differently:**
   - profile the exact production statement before choosing a fix;
   - when dropping a foreign key, search for every path that relied on its cascade, scripts included.
+
+### Week 4 review (2026-12-08 – 2026-12-09)
+- **Planned:** a synthetic GST invoice test set (plus about 10 masked real invoices); LLM extraction with vision and JSON-schema output behind an interface, key from the environment; GST validation rules; a review queue and an approve endpoint that sends the payable to recon-engine; cost controls (cache, rate limit, tokens and ₹ per invoice).
+- **Done:** commits `5bb818a` … `96354ab`:
+  - the invoice generator: 5 layouts, JPEG scans, 6 injected problems with an answer key (decision 27);
+  - hand-written GST rules and a paise parser;
+  - the extraction pipeline: provider interface, structured output, evidence check, cache, rate limit, micro-USD cost, review decision (decisions 28–29);
+  - the service: review queue, approve plus outbox in one transaction, duplicate-bill index (decisions 30–31); `POST /payables` in recon-engine;
+  - `invoice-eval` with a spend cap, then the Ollama and Gemini providers (decision 38).
+
+  **DoD: met, with a local model** (DOCUMENTATION §13):
+  - field accuracy 88.5%, key fields 80.7%;
+  - 95.0% sent to review, slip-through 0;
+  - ₹0 per invoice, p50 113.1 s, p95 400.4 s.
+- **Slipped (and why):**
+  - **no real invoices:** all test data is synthetic (decision 27), so nothing is known yet about real layouts, stamps or handwriting;
+  - **Claude's accuracy is unmeasured:** there is no API budget (J-019). The service still defaults to Claude, so the numbers describe the local model only.
+- **Metrics snapshot** (M1): 60 held-out invoices, 5,172 fields; 0 refused, truncated or invalid; tests: 319 Python.
+- **Biggest problem this week:** [J-019](#j-019-no-api-budget-the-extraction-eval-moved-to-a-local-model). The measurement plan assumed a paid API. The provider interface meant the fix touched no pipeline code. Runner-up: [J-013](#j-013-the-invoice-generators-answer-key-had-invoices-with-two-problems), an answer key that was wrong before any model saw it.
+- **What I'd do differently:**
+  - budget the eval before designing it: the free local path should have been the first plan, not the fallback;
+  - keep a separate tuning seed next to the held-out one, so a fix for the two systematic errors can be tested now without spending the held-out set.
 
 ### Week 5 review (2026-12-08 – 2026-12-09)
 - **Planned:** match approved payables against bank debits, reusing the matcher; a minimal React dashboard (match rate, open exceptions by kind and ₹, invoice review queue); finalise both reports, a README demo GIF and CV bullets.

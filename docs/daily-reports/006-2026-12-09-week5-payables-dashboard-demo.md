@@ -3,7 +3,7 @@
 - **Date:** 2026-12-08 – 2026-12-09
 - **Build-plan week:** 4 (steps 4–5, step 6 part 1) and 5 (complete)
 - **Commits:** `ddf6a91` … `8aa959b`, plus this session-end docs commit
-- **CI:** pushed up to `debc678`; [run 48222586891](https://github.com/Rikacious/ledgerloop/actions/runs/48222586891) green (Rust, Python, Eval). The commits after it (dashboard, demo, docs) aren't pushed yet.
+- **CI:** all pushed; [run 48257311854](https://github.com/Rikacious/ledgerloop/actions/runs/48257311854) green on `9f3c9c8`.
 
 # What was built, and why
 

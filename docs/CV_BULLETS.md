@@ -1,6 +1,6 @@
 # CV bullets
 
-Every number here comes from a command actually run, recorded in [DOCUMENTATION §13](DOCUMENTATION.md#13-results) with its dataset, machine and date. All data is **synthetic** (`tools/datagen`); say so if asked. Extraction accuracy is left out until the paid `invoice-eval` run is done (§12.5).
+Every number here comes from a command actually run, recorded in [DOCUMENTATION §13](DOCUMENTATION.md#13-results) with its dataset, machine and date. All data is **synthetic** (`tools/datagen`); say so if asked. Extraction accuracy is from a local model (`qwen2.5vl:7b` through Ollama), not Claude: no paid API run was done.
 
 ## Bullets
 
@@ -10,6 +10,7 @@ Every number here comes from a command actually run, recorded in [DOCUMENTATION 
 - Built a Postgres job queue (`FOR UPDATE SKIP LOCKED`, leases with heartbeats, fencing, exponential backoff); a worker killed mid-run was taken over after its **60 s** lease and the job succeeded on the retry.
 - Matched approved supplier invoices to bank debits, including payments net of TDS and one payment covering several invoices: **2,297 of 2,301** expected matches on three 1,000-payable test sets, with **no payment matched to the wrong invoice**, even under a 5× density stress test.
 - Made the invoice pipeline safe to operate: a transactional outbox with a status allow-list for retries, a duplicate-bill check on (GSTIN, financial year, invoice number), and an eval harness with a hard USD spend cap that runs offline in CI.
+- With no budget for API calls, measured extraction on a **local 7B vision model** behind the same provider interface (₹0 per invoice): **88.5% of fields** on 60 held-out invoices and **0 invoices with a wrong field marked ready to approve**, because the review rules caught both of the model's systematic errors.
 
 ## Where each number comes from
 
@@ -20,3 +21,4 @@ Every number here comes from a command actually run, recorded in [DOCUMENTATION 
 | 4 | takeover after the 60 s lease, succeeded on attempt 2 | §13, kill test (2026-12-08) |
 | 5 | 2,297 / 2,301; 0 wrong debits; stress set 0 wrong debits | §13, `payables-eval` (2026-12-08); journal J-018 |
 | 6 | (no number) | §7.9, §12.5; journal J-015 |
+| 7 | 88.5% (4,575 / 5,172); slip-through 0; ₹0 | §13, invoice extraction (2026-12-09, M1); journal J-019 |
