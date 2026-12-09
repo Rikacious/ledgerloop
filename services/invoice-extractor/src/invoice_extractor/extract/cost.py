@@ -56,8 +56,16 @@ def _div_half_up(n: int, d: int) -> int:
     return (2 * n + d) // (2 * d)
 
 
+# Models with no per-token charge (decision 38): a local model served by Ollama, and Gemini's
+# free tier. The prefix is set by the provider, so a paid Gemini call ("gemini/...") can never
+# be priced at zero by mistake. Electricity and hardware are not counted.
+FREE_PREFIXES = ("ollama/", "gemini-free/")
+
+
 def hop_cost_micro_usd(hop: Hop) -> int | None:
     """None if the model has no price in the table (logged; the tokens are still stored)."""
+    if hop.model.startswith(FREE_PREFIXES):
+        return 0
     p = PRICES.get(hop.model)
     if p is None:
         return None

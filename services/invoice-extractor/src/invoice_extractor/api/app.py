@@ -26,12 +26,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from invoice_extractor.config import Settings
 from invoice_extractor.db import store
 from invoice_extractor.db.migrate import migrate
-from invoice_extractor.extract.anthropic_provider import AnthropicProvider
 from invoice_extractor.extract.convert import to_gst_invoice
 from invoice_extractor.extract.cost import micro_usd_to_paise
 from invoice_extractor.extract.fake import provider_from_dir
 from invoice_extractor.extract.pipeline import Extractor, assess, sha256_hex
 from invoice_extractor.extract.provider import Provider, ProviderError
+from invoice_extractor.extract.providers import make_provider
 from invoice_extractor.extract.ratelimit import RateLimiter
 from invoice_extractor.extract.review import EXTRACTED, NEEDS_REVIEW, Reason, status_for
 from invoice_extractor.extract.schema import HEADER_FIELDS, InvoiceExtraction, LineRead, Read
@@ -137,13 +137,7 @@ def create_app(
         prov = (
             provider
             or (provider_from_dir(settings.fake_dir) if settings.fake_dir else None)
-            or AnthropicProvider(
-                settings.llm_model,
-                effort=settings.llm_effort,
-                max_tokens=settings.llm_max_tokens,
-                fallbacks=settings.llm_fallbacks,
-                max_retries=settings.llm_max_retries,
-            )
+            or make_provider(settings)
         )
         limiter = RateLimiter(settings.llm_max_concurrency, settings.llm_requests_per_min)
         client = http or httpx.AsyncClient()

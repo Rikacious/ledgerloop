@@ -29,6 +29,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from invoice_extractor.config import DEFAULT_MODELS
 from invoice_extractor.extract.anthropic_provider import AnthropicProvider, request_params
 from invoice_extractor.extract.cache import NoCache
 from invoice_extractor.extract.convert import Unreadable, to_gst_invoice
@@ -737,15 +738,28 @@ def main(argv: list[str] | None = None) -> int:
 
     run = sub.add_parser("run", help="extract every file; append results to --raw")
     run.add_argument("--set", type=Path, required=True)
-    run.add_argument("--model", default="claude-opus-5-5")
+    run.add_argument(
+        "--provider",
+        choices=("anthropic", "ollama", "gemini"),
+        default="anthropic",
+        help="ollama: a local model, no cost; gemini: the free tier, synthetic data only",
+    )
+    run.add_argument("--model", help="default: the provider's default (config.DEFAULT_MODELS)")
     run.add_argument("--fake", action="store_true", help="FakeProvider from the answer key")
     run.add_argument("--raw", type=Path, required=True)
-    run.add_argument("--max-usd", type=_usd_to_micro, help="required unless --fake")
+    run.add_argument(
+        "--max-usd", type=_usd_to_micro, help="required for a paid run (anthropic, gemini paid)"
+    )
     run.add_argument("--limit", type=int)
     run.add_argument("--resume", action="store_true")
     run.add_argument("--effort", default="medium")
-    run.add_argument("--concurrency", type=int, default=4)
+    run.add_argument(
+        "--concurrency", type=int, help="default 4; 1 for ollama (one model on one GPU)"
+    )
+    run.add_argument("--rpm", type=int, default=50, help="requests per minute (free tiers: lower)")
     run.add_argument("--no-fallbacks", action="store_true")
+    run.add_argument("--ollama-url", default="http://localhost:11434")
+    run.add_argument("--gemini-tier", choices=("free", "paid"), default="free")
 
     score = sub.add_parser("score", help="score saved results (no API calls)")
     score.add_argument("--set", type=Path, required=True)
@@ -762,17 +776,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        model = args.model or DEFAULT_MODELS[args.provider]
+        concurrency = args.concurrency or (1 if args.provider == "ollama" else 4)
+        budget = counter = None
         if args.fake:
             provider: Provider = provider_from_dir(args.set)
-            budget = counter = None
+        elif args.provider == "ollama":
+            # Local: no per-token charge, so no budget to guard (decision 38).
+            from invoice_extractor.extract.ollama_provider import OllamaProvider
+
+            provider = OllamaProvider(model, base_url=args.ollama_url)
+        elif args.provider == "gemini":
+            from invoice_extractor.extract.gemini_provider import GeminiProvider
+
+            if args.gemini_tier == "paid":
+                parser.error("gemini paid tier: no prices in cost.PRICES, so no budget guard")
+            provider = GeminiProvider(model, free_tier=True)
         else:
             if args.max_usd is None:
                 parser.error("a paid run needs --max-usd")
-            provider = AnthropicProvider(
-                args.model, effort=args.effort, fallbacks=not args.no_fallbacks
-            )
+            provider = AnthropicProvider(model, effort=args.effort, fallbacks=not args.no_fallbacks)
             budget = Budget(args.max_usd)
-            counter = anthropic_counter(provider.client, args.model, args.effort)
+            counter = anthropic_counter(provider.client, model, args.effort)
         result = asyncio.run(
             run_set(
                 args.set,
@@ -780,7 +805,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.raw,
                 limit=args.limit,
                 resume=args.resume,
-                concurrency=args.concurrency,
+                concurrency=concurrency,
+                requests_per_minute=args.rpm,
                 budget=budget,
                 counter=counter,
                 fallbacks=not args.no_fallbacks,

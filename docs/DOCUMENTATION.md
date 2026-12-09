@@ -674,9 +674,28 @@ A call with no usable extraction raises `ProviderError(kind)`:
 | `unavailable` | 429 / 5xx / connection error after the SDK's retries | Raised: nothing to review, try later |
 | `config` | 400 / 401 / 403 / 404 | Raised: an operator must fix the key, model or request |
 
-Implementations:
-- `AnthropicProvider`, for production and the eval;
+Implementations, chosen by `LLM_PROVIDER` (`providers.make_provider`, decision 38):
+- `AnthropicProvider` (`anthropic`, the default): Claude through the paid API;
+- `OllamaProvider` (`ollama`): a local vision model, no key and no per-token cost;
+- `GeminiProvider` (`gemini`): Gemini's free tier, for synthetic invoices only;
 - `FakeProvider`, for tests and CI: it answers by file hash, so no key, network or cost is needed.
+
+All three real providers send the same system prompt and the same JSON schema, at `temperature` 0 where the API takes one (the Anthropic call uses `effort` instead), and map their failures to the same five kinds.
+
+**The Ollama call** (`ollama_provider.py`). Plain HTTP (`httpx`) to Ollama's `POST /api/chat`, `stream: false`. The request fields were checked against Ollama's API reference.
+- `format` = the JSON schema, so Ollama constrains decoding to it; `options`: `temperature` 0, `seed` 0, `num_ctx` 16,384, `num_predict` 8,192; `keep_alive` 30 minutes, so the model stays loaded between invoices.
+- **Ollama takes text and images, not PDFs.** A PDF is sent as its **text layer** (pypdf, the same `pdf_text` the evidence check uses) **plus each page rendered as a PNG** at 110 dpi (pypdfium2). The text gives exact characters; the images give the layout, which a text dump loses (which number is in which column). A note in the user message says so. A JPEG/PNG scan is sent as it is.
+- `done_reason` `length`, or `eval_count` reaching `num_predict`, is `truncated`; a reply that isn't valid against the schema is `invalid_output`. A 404 or "not found" is `config` with the `ollama pull` command to run; a 5xx, timeout (600 s) or refused connection is `unavailable`.
+- The model is recorded as `ollama/<name>`.
+
+**The Gemini call** (`gemini_provider.py`, SDK `google-genai` 3.8, async client). The bindings were read from the installed SDK (`GenerateContentConfig.model_fields`, `errors`), because the docs pages didn't cover the `generateContent` request body.
+- The file as an inline part (`Part.from_bytes`; Gemini reads PDFs natively), then the same instruction. `system_instruction`, `temperature` 0, `response_mime_type` `application/json`, `response_json_schema` = the JSON schema.
+- `prompt_feedback.block_reason`, or a `finish_reason` of `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` or `IMAGE_SAFETY`, is `refused`; `MAX_TOKENS` is `truncated`. A 429 is `unavailable` (the free tier's quota); other 4xx are `config`.
+- Thinking tokens (`thoughts_token_count`) are counted as output.
+- The model is recorded as `gemini-free/<name>` on the free tier and `gemini/<name>` otherwise.
+- **Synthetic invoices only:** on the free tier, Google may use prompts to improve its products (Gemini API pricing page, 2026-12-09). The key comes only from `GEMINI_API_KEY`.
+
+**Zero cost** (`cost.py`): a hop whose model starts with `ollama/` or `gemini-free/` costs 0. The prefix comes from the provider, so a paid Gemini call (`gemini/…`) has no price and shows as unknown, never as free. Electricity and hardware are not counted.
 
 **The Anthropic call** (`anthropic_provider.py`, SDK `anthropic` 2.18, async client). The bindings were checked against the installed SDK (`inspect.signature`) and the Claude API docs, not guessed.
 - `client.beta.messages.create`, using the beta namespace because `fallbacks` and `betas` are beta parameters.
@@ -1126,7 +1145,11 @@ Orders and settlement lines are read from the current tables, so rows imported a
 
 | `EXTRACTOR_DATABASE_URL` (else `DATABASE_URL`) | extractor | none (required) | Postgres for schema `extractor`. Tests use `TEST_DATABASE_URL` (else `DATABASE_URL`, else the compose default) and create a throwaway database per module. |
 | `ANTHROPIC_API_KEY` | extractor | none | Read by the Anthropic SDK itself, never by our code or logs. An `ant auth login` profile works instead. Without either, uploads fail with `502`. |
-| `LLM_MODEL` | extractor | `claude-opus-5-5` | Decision 28. |
+| `LLM_PROVIDER` | extractor | `anthropic` | `anthropic`, `ollama` or `gemini` (decision 38). |
+| `LLM_MODEL` | extractor | per provider | Empty means the provider's default: `claude-opus-5-5` (decision 28), `qwen2.5vl:7b` or `gemini-3.5-flash-lite` (decision 38). |
+| `OLLAMA_URL` | extractor | `http://localhost:11434` | Ollama's address. In compose the extractor uses `OLLAMA_URL_CONTAINER`, default `http://host.docker.internal:11434` (Ollama runs on the host). |
+| `GEMINI_API_KEY` | extractor | none | Read by the `google-genai` SDK only. Free tier, synthetic invoices only. |
+| `GEMINI_TIER` | extractor | `free` | `free` prices Gemini calls at zero; `paid` records them as unpriced. |
 | `LLM_EFFORT` | extractor | `medium` | `low` … `max`; always sent explicitly. |
 | `LLM_MAX_TOKENS` | extractor | `16000` | Output cap; hitting it sends the invoice to review (`llm_truncated`). |
 | `LLM_FALLBACKS` | extractor | `default` | `default`: server-side refusal fallback; `off`. |
@@ -1806,6 +1829,7 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 | 35 | Payable-matching parameters: a 0–120-day window after the invoice date; due after 45 days (the MSMED Act ceiling for micro and small suppliers); a supplier key of 12 letters and digits, at least 4; a reference of at least 6. The test data is a second bank account (`ACC-PAY-01`) generated by `datagen-payments` | Per-supplier credit terms; fuzzy name matching (edit distance); adding supplier payments to the existing bank file | Per-supplier terms need a supplier master the project doesn't have yet (§16). Fuzzy matching would add a threshold to tune, and false positives. A substring of a squashed name is explainable and covers bank truncation. A separate account keeps every existing dataset and result byte-identical | 2026-12-08 |
 | 36 | The dashboard reads one summary endpoint, `GET /summary`, which returns integer `{matched, eligible}` pairs and exceptions by kind and current status | Compute totals in the browser from `/reports/daily` and `/recon-runs/{id}` | The daily report groups by business date, so exceptions without one would drop out, and `/recon-runs/{id}` counts every status. Keeping the arithmetic in one tested query stops the dashboard from re-implementing business rules. Integer pairs leave rounding to the display | 2026-12-09 |
 | 37 | The dashboard is served by nginx, which proxies both APIs under one origin (`/api/recon`, `/api/extractor`), resolving them per request | CORS on both services; recon-engine serving the static files | No backend change and no allowed-origin settings to keep in step; the browser never makes a cross-origin call. Serving from recon-engine would tie the frontend to one service and still need CORS for the extractor. Per-request resolution lets nginx start, and the other panels work, when a service is down | 2026-12-09 |
+| 38 | With no budget for paid API calls, invoice extraction is measured with a **local model through Ollama** (`qwen2.5vl:7b`, Q4_K_M), behind the same `Provider` interface, with the same prompt and JSON schema, at temperature 0. A Gemini free-tier provider is added for synthetic invoices only. `LLM_PROVIDER` selects the provider; Claude stays the default in code, but its accuracy is unmeasured | Paid Claude runs (the plan in §12.5); Gemini's free tier as the main measurement; text-layer-only input for PDFs; a smaller model that fits in 6 GB of VRAM (`qwen2.5vl:3b`, `gemma3:4b`) | The developer can't pay for any API. A local model costs ₹0 per invoice, needs no key, and keeps invoices on the machine. Gemini's free tier may use prompts to improve Google's products, so it can't be the path for real invoices. qwen2.5vl:7b is the strongest of the small vision models at reading documents and following a schema; it doesn't fit 6 GB, so about half runs on the CPU, which costs latency, not accuracy. PDFs go as text layer plus page images, closest to what Claude gets | 2026-12-09 |
 
 ## 15. Security and privacy
 

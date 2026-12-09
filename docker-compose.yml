@@ -71,13 +71,20 @@ services:
     environment:
       EXTRACTOR_DATABASE_URL: postgresql://ledgerloop:ledgerloop@db:5432/ledgerloop
       RECON_URL: http://api:8080
+      LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-claude-opus-5-5}
+      LLM_MODEL: ${LLM_MODEL:-}
+      # Ollama runs on the host, not in compose: reach it through Docker's host alias.
+      OLLAMA_URL: ${OLLAMA_URL_CONTAINER:-http://host.docker.internal:11434}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_TIER: ${GEMINI_TIER:-free}
       LLM_EFFORT: ${LLM_EFFORT:-medium}
       USD_INR: ${USD_INR:-88.00}
       EXTRACTOR_FAKE_DIR: ${EXTRACTOR_FAKE_DIR:-}
     volumes:
       - ./data:/data:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # Linux Docker; Desktop has it already
     ports:
       - "8090:8090"
     depends_on:
