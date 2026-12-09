@@ -34,20 +34,38 @@
 
 ## 1. Overview
 
-<!-- TODO: One paragraph. What LedgerLoop does, who it is for (small businesses, D2C sellers, CA firms), and the two components. -->
+LedgerLoop is automated bookkeeping for Indian small businesses, D2C sellers, and the CA firms that keep their books. It has two services and a dashboard:
+- **recon-engine** (Rust) imports order exports, payment-gateway settlement reports and bank statements. It matches orders to settlements to bank credits, and approved supplier invoices to bank debits. It raises an exception, with the ₹ at stake, for every missing or short settlement, fee overcharge, duplicate refund, unexplained credit, overdue or mis-paid supplier bill, and duplicate or unexplained payment.
+- **invoice-extractor** (Python) reads GST purchase invoices (PDFs and scans) with an LLM, checks them against GST rules and against bills already received, and sends anything doubtful to a reviewer. Approved invoices become payables in recon-engine.
+- **The dashboard** shows the match rate, the open exceptions by kind and ₹, and the invoice review queue.
+
+All data in this repository is synthetic (§12).
 
 ## 2. Business problem and value
 
-<!-- TODO:
-- How reconciliation and invoice entry are done manually today.
-- What goes wrong: missed or short settlements, fee overcharges, duplicate refunds, duplicate supplier bills, hours of manual matching.
-- How LedgerLoop addresses each one.
-- Which metrics (section 13) show the value. Measured numbers only; label simulated data.
--->
+**How it's done today.** A small seller is paid through UPI, cards and wallets via a payment gateway. The gateway nets its fee and GST and pays out in batches, a day or more later, often several batches in one bank credit. To check that every order was paid in full, someone exports orders, the gateway's settlement report and the bank statement into a spreadsheet and matches them with lookups, usually monthly. On the other side, supplier invoices are typed into the accounting software by hand, and payments are ticked off against them from the bank statement.
+
+**What goes wrong**, and what LedgerLoop does about each:
+
+| Problem | What LedgerLoop does |
+|---|---|
+| An order is never settled, or settled short | `missing_settlement`, `partial_payment`, with the shortfall in ₹ (§7.2) |
+| The gateway charges more than the contract rate | `excess_fee`, recomputing every fee from the contract (§7.4) |
+| A refund is processed twice | `duplicate_refund` |
+| A payout never reaches the bank, or arrives short | `missing_payout`, `batch_mismatch` (§7.3) |
+| Money arrives that nobody can explain | `orphan_bank_credit` |
+| A supplier bill is entered twice | the duplicate-bill check: the same supplier, financial year and invoice number (§7.8) |
+| A bill is typed in wrong | LLM extraction plus GST rules; anything doubtful goes to review (§7.7, §7.8) |
+| A supplier is paid twice, short, late or not at all | `duplicate_payment`, `payment_mismatch`, `overdue_payable`, `unexplained_debit` (§7.10) |
+| Hours of manual matching | a run over 1M orders takes 11.9 s (§13) |
+
+**What the measurements show** (§13; all on **simulated** data from `tools/datagen`, so they show the logic is right on known answers, not how messy real data is):
+- reconciliation: every injected anomaly found, with the exact ₹ and no false positives, at 5,000, 100k and 1M orders (for example 17,109 / 17,109 at 1M);
+- auto-match rate 99.5% at 1M orders; everything else is an exception for a person;
+- payable matching: 2,297 of 2,301 expected matches on three 1,000-payable sets, and no payable matched to the wrong bank debit;
+- invoice extraction accuracy on a real LLM: not yet measured (§12.5).
 
 ## 3. Features
-
-<!-- TODO: Bullet list of SHIPPED features only. Move items here from BUILD_PLAN.md as they are completed. -->
 
 Week 0 (infrastructure only; no business features yet):
 
@@ -96,12 +114,7 @@ Week 4 (in progress):
 
 ## 4. Architecture
 
-<!-- TODO (as components are built):
-- One paragraph per component.
-- Data flow: file upload → import → match → exceptions → report; invoice → extract → validate → review → payable.
--->
-
-As built (week 3):
+As built (week 5):
 
 ```mermaid
 flowchart LR
@@ -117,7 +130,14 @@ flowchart LR
     X -->|"PDF / image → structured JSON"| L["Claude API<br/>(claude-opus-5-5)"]
     X -->|"schema extractor:<br/>invoices, extractions, outbox"| DB
     X -->|"outbox sender: POST /payables<br/>(idempotent on the bill key)"| API
+    B[Browser] -->|":3000"| N["web: nginx<br/>(React build)"]
+    N -->|"/api/recon/* (GET /summary, …)"| API
+    N -->|"/api/extractor/* (review queue)"| X
 ```
+
+**Data flows:**
+- **Money in:** files upload (`POST /imports`) → parse and validate → stored idempotently → a run (`POST /reconciliations`, on a worker) → matches and exceptions → `/exceptions`, `/reports/daily`, `/summary` and the dashboard.
+- **Money out:** invoice upload (`POST /invoices`) → LLM extraction → GST rules, evidence check and duplicate check → `extracted` or `needs_review` → a person approves → outbox → `POST /payables` → the next run matches it against bank debits (stage 5) → payable exceptions.
 
 - **invoice-extractor** (Python, added in week 4): upload → LLM extraction (cached by file hash) → GST rules + evidence + confidence → `extracted` or `needs_review` → approve → outbox → recon-engine (§7.7–§7.9).
 
@@ -126,22 +146,21 @@ flowchart LR
   - **A reconciliation run** reads one consistent snapshot of the stored rows, runs the pure matcher (§7.2, §7.3) on a blocking thread, and writes that run's matches and exceptions. Runs are background jobs (§7.6): the API only queues them, and worker processes of the same binary (`ROLE=worker`) run them. `POST /recon-runs` still runs one synchronously, as a development shortcut.
 - **tools/datagen** produces realistic synthetic files plus the answer key.
 - **tools/eval** scores a run against that key (§12). CI runs this whole loop on every push.
+- **web** (React, added in week 5) is a read-only dashboard served by nginx, which proxies both APIs on the same origin (§7.11).
 
 The API waits for Postgres to be healthy (compose `service_healthy`), applies the embedded migrations, then serves requests. Nothing is listening until the migrations have finished.
 
 ## 5. Tech stack and why
-
-<!-- TODO: Fill the remaining rows as choices are made. -->
 
 | Layer | Choice | Why this over alternatives |
 |---|---|---|
 | Recon service | Rust (stable, currently 1.100) + axum 0.8 + tokio | Predictable performance and memory for the 1M-order matcher; the type system makes money and state bugs harder to write. axum is the tokio-native, tower-based default for Rust web services. |
 | Database access | sqlx 0.9 (Postgres, rustls) | Plain SQL with optional compile-time checking, built-in migrations and `#[sqlx::test]`. An ORM (Diesel, SeaORM) would hide the SQL that matching depends on. |
 | Database | PostgreSQL 16 (Docker) | `COPY` for bulk load, `FOR UPDATE SKIP LOCKED` for the job queue, transactional DDL for migrations. |
-| Background jobs | | |
-| Extractor service | | |
-| LLM provider | | |
-| Dashboard | | |
+| Background jobs | A Postgres `jobs` table, claimed with `FOR UPDATE SKIP LOCKED`, leases and heartbeats (§7.6) | No extra infrastructure: the queue is transactional with the data it works on. Redis or a broker would add a service and a second source of truth for a few jobs a day. |
+| Extractor service | Python 3.11, FastAPI, pydantic v2, psycopg 3, pypdf | The LLM SDKs and PDF tooling are best in Python; pydantic gives the structured-output schema and validation in one place. Its own schema in the same Postgres (decision 30). |
+| LLM provider | Anthropic API, `claude-opus-5-5` by default, behind a `Provider` interface; JSON-schema structured output (§7.7) | Vision and structured output in one call. The interface keeps the pipeline testable offline (`FakeProvider`) and the model swappable; the default is to be revisited with measured accuracy and cost (decision 28). |
+| Dashboard | React 19 + TypeScript + Vite, plain CSS; nginx in the container (§7.11) | Small and standard; no UI or chart library to learn or explain for three panels. nginx gives one origin, so no CORS (decision 37). |
 | Property testing | proptest (Rust) | Generates random inputs and shrinks failures to a minimal case; used for the money round trip and the matcher's invariants. |
 | Python tooling | uv workspace (one `uv.lock`), ruff, pytest | One fast tool for environments, locking and running; one lockfile for all Python packages. |
 | CI | GitHub Actions | Built into the GitHub repo; runs Postgres as a service container for integration tests. |
@@ -1254,8 +1273,6 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 
 ## 11. Testing strategy
 
-<!-- TODO: unit tests, property-based tests (matcher invariants), eval suite against ground truth, as they are added. -->
-
 - **Integration tests (Rust):** `services/recon-engine/tests/`. The router is called in-process with `tower::ServiceExt::oneshot`, so no port is bound. `#[sqlx::test]` creates a throwaway database per test on the server named by `DATABASE_URL` and applies `migrations/` to it.
 - **Unit tests (Rust):** in-module `#[cfg(test)]` tests for money parsing and each CSV parser, with a good row and every defect type, plus a **proptest** round trip (`paise → formatted string → paise`, plain and Indian grouping).
 - **Database tests (Rust):**
@@ -1289,7 +1306,13 @@ To keep a benchmark database intact, point a second API at its own database, e.g
   - the service against a real Postgres: a throwaway database per module, migrations from the app's startup, a mock recon-engine (`httpx.MockTransport`), covering upload idempotency, review, corrections, approval + outbox, duplicate bills, outbox retry and redelivery, refusals, outages, paging, racing migration runners. Skipped locally without Postgres; fails in CI.
   - No test calls the real API.
 - **Counts (2026-12-08):** 96 Rust tests, 268 Python tests.
-- **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), two jobs:
+- **Week 5:**
+  - payable matching: 13 unit tests in `recon/payable_match.rs`, `tests/payable_matching.rs` against the `datagen-payments` answer key, and `payables-eval` (§12.4);
+  - `tests/summary.rs`: `/summary` agrees with the run and the daily report, and follows workflow changes;
+  - the dashboard: 13 vitest tests on money formatting (§7.11); the panels are checked by the demo, not by automated tests;
+  - `invoice-eval`: 8 offline tests of its scoring and budget guard (§12.5).
+- **Counts (2026-12-09):** 130 Rust tests, 300 Python tests, 13 web tests.
+- **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), four jobs (the first two below, plus *eval* (above) and *web*: `tsc`, vitest, `vite build`):
   - *rust:* Postgres 16 service container; `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
   - *python:* Postgres 16 service container (for the extractor's service tests); `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
 
@@ -1744,8 +1767,6 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 
 ## 14. Design decisions
 
-<!-- TODO: One row per significant decision, added when it is made. -->
-
 | # | Decision | Alternatives considered | Why | Date |
 |---|---|---|---|---|
 | 1 | Money stored as integer paise | f64, decimal type | Exact arithmetic; matches how gateways round | |
@@ -1788,8 +1809,6 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 
 ## 15. Security and privacy
 
-<!-- TODO: API keys, masking of real invoices and statements, what data is logged, what is never stored. -->
-
 - **Secrets** come only from environment variables. `.env` is git-ignored; `.env.example` holds placeholders. The credentials in `docker-compose.yml` are for local development only.
 - **`Config` doesn't implement `Debug`**, so `DATABASE_URL` (which contains the password) can't end up in logs through `{:?}`.
 - **The API container runs as a non-root user** (uid 10001) on a slim runtime image containing only the binary and CA certificates. So does the extractor image (uid 10001, Python slim, built with a whitelist `.dockerignore`, so the build context never includes `.env`, `data/` or `target/`).
@@ -1802,12 +1821,15 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
   - the invoice file itself (`extractor.invoices.content`, up to 10 MB), so a reviewer can see it and corrections can be re-checked against its text layer;
   - the model's raw output. Invoices carry business identifiers (GSTINs, addresses) and are kept in the database only;
   - all test invoices are synthetic (decision 27).
+- **Real data:** none is in the repository. If real invoices or statements are ever used for testing, personal data (names, addresses, account numbers, phone numbers, UTRs) must be masked first, and unmasked files must never be committed (`data/` is git-ignored).
+- **No authentication yet.** Neither API checks who is calling, so both must stay on a private network. The dashboard is read-only on purpose (§7.11): approving and resolving need authentication first (§16).
 
 ## 16. Limitations and future work
 
-<!-- TODO: Honest limits (CSV only, synthetic data, single tenant…) and next steps (live gateway APIs, double-entry ledger, Tally export…). -->
-
 - **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
+- **Scope:** CSV files only (no live gateway or bank APIs); one gateway format and one bank format; a single tenant (no merchants, users or permissions); no authentication on either API.
+- **The dashboard is read-only and its panels have no automated tests** (§7.11); it shows the latest run only, with no history or drill-down to individual exceptions.
+- **Next steps:** live gateway and bank feeds; authentication and per-merchant data; a double-entry ledger with export to Tally or Zoho Books; real (masked) invoices in the eval; marketplace settlements (Amazon, Flipkart).
 - **The invoice test set is synthetic only** (decision 27): no real invoice has been through the extractor. Real invoices have handwriting, stamps, logos, multi-column templates and poor photos that the generator's 5 layouts and simulated scans don't cover.
 - **GST rates are not checked against HSN codes or the date's slab structure** (§7.8): an invoice charging 12% on an item that has been at 5% since the September 2025 rate changes passes, as long as its arithmetic is right. The generator itself still uses the older 12% and 28% slabs.
 - **Payable matching** (§7.10):
