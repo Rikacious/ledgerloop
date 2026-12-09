@@ -2,7 +2,7 @@
 
 Automated bookkeeping for Indian small businesses: **payment reconciliation** and **GST invoice extraction**.
 
-> **Status:** in development. See [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md).
+> **Status:** weeks 0–5 of the [build plan](docs/BUILD_PLAN.md) are built. The invoice extractor's accuracy on a real LLM hasn't been measured yet (it needs a paid run); everything else is measured in [Results](docs/DOCUMENTATION.md#13-results).
 
 ## Why
 
@@ -22,6 +22,18 @@ Small businesses and online sellers get paid through UPI, payment gateways and m
 - [Technical documentation](docs/DOCUMENTATION.md)
 - [Engineering journal: problems and how they were solved](docs/ENGINEERING_JOURNAL.md)
 - [Build plan](docs/BUILD_PLAN.md)
+
+## Demo
+
+One command, on synthetic data, with no API key (the invoice extractor runs in fake mode):
+
+```sh
+bash scripts/demo.sh        # then open http://localhost:3000
+```
+
+It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
+
+![Dashboard: auto-match rate, exceptions by kind with the amount at stake, and the invoice review queue](docs/img/dashboard.png)
 
 ## Quick start
 

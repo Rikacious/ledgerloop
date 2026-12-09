@@ -1126,7 +1126,37 @@ recon-engine loads a `.env` file if present (via `dotenvy`); variables already s
 
 ## 10. Setup and running
 
-<!-- TODO: generate data, import, run a reconciliation, open the dashboard (weeks 1–5). -->
+**Demo: one command** (needs Docker, uv and curl; no API key):
+
+```sh
+bash scripts/demo.sh            # first time
+bash scripts/demo.sh --reset    # delete the demo's database and start again
+```
+
+Then open **http://localhost:3000**. The script:
+1. generates synthetic data into `data/demo/`:
+   - `datagen --orders 5000 --days 30 --seed 42`;
+   - `datagen-payments --count 120 --per-anomaly 4 --seed 5`;
+   - `datagen-invoices --count 30 --per-problem 2 --seed 7`;
+2. starts db, api, 2 workers, the extractor and the dashboard. The extractor runs in fake mode (`EXTRACTOR_FAKE_DIR`), answering from the generator's answer key, so there's no LLM call and no cost;
+3. imports orders, settlements and both bank statements (`ACC-0001`, `ACC-PAY-01`) and posts the 120 payables;
+4. uploads the 30 invoices and approves two clean ones, then waits until the extractor's outbox has delivered them to recon-engine;
+5. queues a reconciliation and waits for the worker;
+6. prints the totals from `GET /summary`.
+
+It runs as its own compose project, `ledgerloop-demo`, with its own database volume. It never touches a development database, and `--reset` deletes only demo data. It uses the same ports, so it refuses to start while another compose project holds 3000, 5432, 8080 or 8090, and it refuses a demo database that already holds data.
+
+**Measured** (2026-12-09, M1, Docker Desktop, images already built):
+
+| Run | Total | Result |
+|---|---|---|
+| `bash scripts/demo.sh` | 37 s (25 s of it starting containers) | run 1: orders 4,976 / 5,000, batches 35 / 35, payables 93 / 122; 109 open exceptions, ₹44,52,367.24 at stake; 12 invoices sent to review (the 2 × 6 injected problems), 18 ready |
+| `bash scripts/demo.sh --reset` | 24 s | identical figures |
+
+A first run on a fresh machine also builds three images; that time wasn't measured. The dashboard on this data is in [docs/img/dashboard.png](img/dashboard.png).
+
+**Dashboard development:** `cd web && npm ci && npm run dev` serves on :3000 with hot reload and proxies to the APIs on :8080 and :8090 (§7.11). On Windows, run `npm test` from an uppercase drive path (`C:\ledgerloop\web`): from `c:\...`, vitest 5 fails every suite with `TypeError: Cannot read properties of undefined (reading 'config')`.
+
 
 **Prerequisites**
 
@@ -1137,6 +1167,7 @@ recon-engine loads a `.env` file if present (via `dotenvy`); variables already s
 | sqlx-cli | 0.9.1 | `cargo install sqlx-cli --no-default-features --features rustls,postgres` |
 | uv | 0.13 | `winget install astral-sh.uv` |
 | Python | 3.11 | managed by uv (`.python-version`) |
+| Node.js (dashboard development only; the demo builds it in Docker) | 22.18 | `winget install OpenJS.NodeJS.LTS` |
 
 **Run the stack**
 
