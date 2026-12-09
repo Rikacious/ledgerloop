@@ -1238,6 +1238,12 @@ wheels = [
 name = "recon-eval"
 version = "0.1.0"
 source = { editable = "tools/eval" }
+dependencies = [
+    { name = "invoice-extractor" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "invoice-extractor", editable = "services/invoice-extractor" }]
 
 [[package]]
 name = "reportlab"

@@ -1224,7 +1224,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 
 ## 12. Evaluation methodology
 
-<!-- TODO (week 4, step 6): invoice extraction scoring (field accuracy, review rate, calibration). The invoice test set is described in §12.2. -->
+<!-- TODO (week 4, step 6): invoice extraction results go to §13 once the paid run is approved and done. -->
 
 **Reconciliation accuracy** (`tools/eval`, run as `uv run recon-eval`). It scores a run's exceptions against the generator's `ground_truth.csv`, reading the exceptions through the API (decision 15).
 
@@ -1462,6 +1462,70 @@ A match row's bill key uses the FY computed from its `invoice_date`.
 - the FY boundary;
 - exceptions identified by bill key and by bank reference;
 - the JSON shape.
+
+### 12.5 Invoice extraction scoring (`invoice-eval`)
+
+`tools/eval/src/recon_eval/invoices.py` measures the extractor (§7.7) against the answer key of `datagen-invoices` (§12.2). It runs each file through the extractor's **own pipeline**, `Extractor.run`: the same provider, prompt, rules, evidence check and review decision as the service. It runs with the cache off (`NoCache`), so every file is a real call.
+
+**Test set:** held out. `datagen-invoices --count 60 --per-problem 3 --seed 2027 --out data/invoice-eval` gives 60 invoices: 18 with injected problems (3 of each type), 55 PDFs and 5 scanned JPEGs. Seed 2027 was never used in development or in fake mode, so nothing was tuned on it.
+
+**Three steps, so a paid call is never repeated:**
+
+```sh
+uv run invoice-eval dry-run --set data/invoice-eval --model claude-opus-5-5 --model ...
+uv run invoice-eval run --set data/invoice-eval --model claude-opus-5-5 \
+    --raw data/invoice-eval/raw-opus.jsonl --max-usd 2 [--limit 2] [--resume]
+uv run invoice-eval score --set data/invoice-eval --raw raw-opus.jsonl --raw ... [--json out]
+```
+
+- **`dry-run`** counts each file's input tokens with `count_tokens`, which is free. It sends the request the provider would send, minus `max_tokens` and `fallbacks`, which `count_tokens` doesn't take. It prints the input cost and a worst case. Output tokens, including Opus's thinking, can't be counted in advance; the pilot run measures them.
+- **`run`** appends one JSON line per file as soon as it is back: extraction, hops, tokens, latency, stop reason, status and reasons. A crash keeps everything paid for, and `--resume` skips the files already done.
+  - **`--max-usd`** is required for a paid run. Before each call, the input tokens are counted and the call's worst case is reserved: all 16,000 output tokens, plus a fallback hop at the most expensive model in the price table. A call starts only if what has been spent, plus every reservation in flight, stays within the cap. Unpriced tokens are charged at the worst case.
+  - Reservations are made inside a concurrency slot, so earlier calls have settled their real cost first.
+  - A `config` error (key, model, request) stops the run. An `unavailable` file is recorded and retried by `--resume`.
+- **`score`** reads only the raw files, so re-scoring never costs anything and gives the same report each time (tested).
+
+**What is scored**, per field, overall, and separately for PDFs and scans:
+
+| Field | Compared as |
+|---|---|
+| supplier / buyer name, line description | text, after normalising case and whitespace |
+| supplier / buyer GSTIN | exactly, after normalising (uppercase, no spaces) |
+| invoice number | normalised like the duplicate key (case and spaces ignored) |
+| invoice date | as a date |
+| place of supply | the 2-digit state code |
+| totals, unit price, taxable, round off | paise, parsed with the system's money parser |
+| tax heads (CGST/SGST/IGST, totals and lines) | paise; a head the invoice doesn't print counts as 0 |
+| rate | basis points |
+| HSN, quantity | exact text; a decimal number |
+
+Line items are paired by position. A line missing from the extraction, or an extra one, is wrong in every field. *Key fields* are the review-deciding header fields (`KEY_FIELDS`, §7.7) plus each line's taxable value, rate and tax heads.
+
+**Review:**
+- **Review rate:** the share of invoices sent to review.
+- **Precision and recall of the review flags.** An invoice *should* be reviewed if it has an injected problem or any wrongly read field.
+- **Slip-through,** the number that matters most: invoices marked ready to approve that carry a wrong field. It is also reported for wrong key fields only.
+- **The duplicate-bill check** is applied in memory, in upload order, exactly as the service does it in the database.
+
+**Calibration:** the accuracy of fields the model rated `high`, `medium` and `low`. A line's fields take the line's confidence.
+
+**Cost and latency:**
+- ₹ and USD per invoice: micro-USD summed, then converted once at `USD_INR` 88.00, an assumption (§9);
+- p50 and p95 provider latency (nearest rank);
+- input and output tokens per invoice;
+- refusals, truncations, invalid outputs, and calls served by a fallback.
+
+**Checked before any spend:**
+- **A fake run on the held-out set:** `run --fake`, the extractor's perfect reader. It scores 5,172 / 5,172 fields, all rated high. It sends exactly the 18 problem invoices to review (15 caught by rules, 3 by the duplicate check), so precision and recall are both 100%, with no slip-through.
+- **Tests** (`tools/eval/tests/test_invoices.py`, 8, offline):
+  - a planted date misreading backed by printed evidence slips through as a key field;
+  - a medium-confidence name misreading in a scan lands in the right columns and calibration bucket;
+  - a missing line;
+  - refusals and outages, and a `config` error aborting the run;
+  - resume without re-sending, and deterministic re-scoring;
+  - the budget guard stopping exactly when the next worst case would cross the cap;
+  - the worst case with a fallback hop;
+  - nearest-rank percentiles.
 
 ## 13. Results
 
