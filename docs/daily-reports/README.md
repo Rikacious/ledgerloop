@@ -11,3 +11,4 @@ File naming: `NNN-YYYY-MM-DD-<topic>.md`, numbered in order.
 | [003](003-2026-12-07-week2-matching-engine.md) | 2026-12-07 | 2 | Matching engine: pure matcher, snapshot runs API, eval and CI accuracy check, FK write cost |
 | [004](004-2026-12-08-week3-hard-cases-jobs-scale.md) | 2026-12-08 | 3 | Many-to-one matching, Postgres job queue with leases, exception workflow, 1M benchmark: run 96 s → 12 s |
 | [005](005-2026-12-08-week4-invoice-extractor.md) | 2026-12-08 | 4 | GST invoice generator, hand-written GST rules, LLM extraction pipeline, extractor service with review queue and transactional outbox |
+| [006](006-2026-12-09-week5-payables-dashboard-demo.md) | 2026-12-09 | 4–5 | Payables end to end (outbox bugs, idempotent receive), stage 5 payable matching, a spend-capped LLM eval, `/summary`, React dashboard behind nginx, one-command demo |
