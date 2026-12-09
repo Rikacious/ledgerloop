@@ -74,7 +74,7 @@ Week 3:
 - Many-to-one matching (Stage 4): a bank credit without a UTR that pays several settlement batches is matched by day totals, then by an exact subset-sum that must have exactly one solution ([§7.3](#73-many-to-one-settlement-matching)).
 - Background jobs: `POST /reconciliations` queues a reconciliation that a worker process runs; `GET /jobs/{id}` reports its status and result. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold leases renewed by heartbeats, retry with exponential backoff, and recover runs left behind by a crashed worker ([§7.6](#76-background-jobs)).
 - Exception workflow: `GET /exceptions` (filter by run, kind and status), `PATCH /exceptions/{id}` (status, assignee, note) with an event history. A status belongs to the stable `exception_key`, so "resolved" carries over to later runs ([§7.5](#75-exceptions-workflow)).
-- `GET /matches` (order, batch and payable matches of a run) and `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) ([§8](#8-api-reference)).
+- `GET /matches` (order, batch and payable matches of a run) `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) and `GET /summary` (whole-run totals for the dashboard) ([§8](#8-api-reference)).
 - Scale, measured at 1M orders (§13):
   - imports load with `COPY` through a staging table and skip duplicates with an anti-join under a per-kind lock: 39.0 s for 1,001,000 orders;
   - a full reconciliation takes 11.9 s (median of 3), with ~980 MB peak memory;
@@ -893,8 +893,6 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 
 ## 8. API reference
 
-<!-- TODO: Add a row per endpoint as it is implemented. -->
-
 | Service | Method | Path | Purpose | Request | Response |
 |---|---|---|---|---|---|
 | recon | GET | `/health` | Liveness plus database reachability | none | `200` or `503`, JSON (below) |
@@ -912,6 +910,14 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | recon | POST | `/recon-runs` | Run a reconciliation over everything imported (synchronous in week 2) | optional JSON `{"as_of": "YYYY-MM-DD"}` | `201` run summary, `422` bad body |
 | recon | GET | `/recon-runs/{id}` | A run's status, counts and exceptions per kind | none | `200` run summary, `404` |
 | recon | GET | `/recon-runs/{id}/exceptions` | A run's exceptions, in id order | `?kind=`, `?limit=` (default 1,000, max 10,000), `?after_id=` | `200` page, `404` run, `422` unknown kind |
+| recon | POST | `/reconciliations` | Queue a reconciliation run as a background job | optional JSON `{"as_of"}` | `202` `{job_id, status}` |
+| recon | GET | `/jobs/{id}` | A job's status, attempts, last error and result (`result.run_id`) | none | `200`, `404` |
+| recon | GET | `/exceptions` | The latest (or a given) run's exceptions with workflow status | `?run_id=`, `?kind=`, `?status=`, `?limit=`, `?after_id=` | `200` `{run_id, exceptions, next_after_id}`; `404` no run yet |
+| recon | PATCH | `/exceptions/{id}` | Change workflow status, assignee or note (§7.5) | JSON `{status?, assignee?, note?}` | `200` exception; `409` invalid transition |
+| recon | GET | `/exceptions/{id}/events` | The exception key's status history | none | `200` `{exception_key, events}`, `404` |
+| recon | GET | `/matches` | A run's order, batch or payable matches | `?type=` (required), `?run_id=`, `?date_from=`, `?date_to=`, `?limit=`, `?after=` | `200` `{run_id, type, matches, next_after}` |
+| recon | GET | `/reports/daily` | Auto-match rate and ₹ at risk per IST day | `?run_id=`, `?date=` or `?date_from=` / `?date_to=` | `200` daily report |
+| recon | GET | `/summary` | Whole-run totals for the dashboard: match counts, exceptions by kind and status, ₹ at risk | `?run_id=` (default: latest succeeded run) | `200` summary; `404` no run yet |
 
 **`GET /health`** runs `SELECT 1` on the connection pool.
 
@@ -1045,6 +1051,17 @@ Run summaries (`GET /recon-runs/{id}`, and a job's result) also report `payables
 - `at_risk_paise` and `at_risk_by_kind` (count and ₹ per kind): exceptions whose status is `open` or `in_review`, by their `business_date`.
 
 Orders and settlement lines are read from the current tables, so rows imported after the run count as unmatched until the next run.
+
+**`GET /summary`** (`run_id`, default the latest succeeded run) gives whole-run totals, which the dashboard shows first:
+- `run`: the run summary, as `GET /recon-runs/{id}` returns it;
+- `match_rate`: `orders`, `batches` and `payables`, each `{matched, eligible}`.
+  - Orders and batches use the daily report's definitions, summed over every day.
+  - Payables are eligible if the run saw them (`payables_matched + payables_unmatched`).
+  - The API sends integer pairs, never a rounded rate; the client divides.
+- `exceptions`: `[{kind, status, count, delta_paise}]`, every exception of the run grouped by kind and **current** workflow status. Unlike the daily report, this includes exceptions with no business date.
+- `at_risk`: `{count, delta_paise, by_kind}`, the `open` and `in_review` part of `exceptions`.
+
+`run.exceptions_by_kind` describes what the run found and doesn't change; `at_risk` falls as people resolve or ignore exceptions. Tested in `tests/summary.rs`: the totals equal the run's and the daily report's, a resolved exception leaves `at_risk` (its count and ₹), payables count every payable the run saw, and no run gives 404.
 
 `status` is `queued` (waiting, possibly for a retry's backoff: see `run_after` and `last_error`), `running` (a worker holds a lease until `lease_expires_at`), `succeeded` or `failed`. `GET /recon-runs/{id}` shows the run's `job_id`.
 
@@ -1712,6 +1729,7 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 | 33 | Payable matching runs inside the reconciliation run (stage 5), on the same snapshot, with results under the same `run_id` | A separate payables run with its own job kind and run table | One run explains the whole bank statement, and a debit can't be claimed by two independent processes that disagree. A separate run would duplicate the snapshot, job and run plumbing for no gain | 2026-12-08 |
 | 34 | TDS is recognised on the taxable value at 0.1 / 1 / 2 / 10%, within ₹1, so payables carry `taxable_paise` (optional in the API) | Exact totals only, with TDS-deducted payments reported as mismatches | Indian B2B payments are routinely made net of TDS, so exact-only matching would flood the queue with false mismatches. The ₹1 tolerance accepts TDS rounded to the paisa or the rupee without knowing the payer's rule. The field is optional so an older extractor's outbox rows still deliver | 2026-12-08 |
 | 35 | Payable-matching parameters: a 0–120-day window after the invoice date; due after 45 days (the MSMED Act ceiling for micro and small suppliers); a supplier key of 12 letters and digits, at least 4; a reference of at least 6. The test data is a second bank account (`ACC-PAY-01`) generated by `datagen-payments` | Per-supplier credit terms; fuzzy name matching (edit distance); adding supplier payments to the existing bank file | Per-supplier terms need a supplier master the project doesn't have yet (§16). Fuzzy matching would add a threshold to tune, and false positives. A substring of a squashed name is explainable and covers bank truncation. A separate account keeps every existing dataset and result byte-identical | 2026-12-08 |
+| 36 | The dashboard reads one summary endpoint, `GET /summary`, which returns integer `{matched, eligible}` pairs and exceptions by kind and current status | Compute totals in the browser from `/reports/daily` and `/recon-runs/{id}` | The daily report groups by business date, so exceptions without one would drop out, and `/recon-runs/{id}` counts every status. Keeping the arithmetic in one tested query stops the dashboard from re-implementing business rules. Integer pairs leave rounding to the display | 2026-12-09 |
 
 ## 15. Security and privacy
 

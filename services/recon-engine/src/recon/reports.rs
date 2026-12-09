@@ -1,5 +1,6 @@
-//! Read-only views of a run: its matches (`GET /matches`) and a per-day summary
-//! (`GET /reports/daily`). DOCUMENTATION §8.
+//! Read-only views of a run: its matches (`GET /matches`), a per-day summary
+//! (`GET /reports/daily`) and whole-run totals for the dashboard (`GET /summary`).
+//! DOCUMENTATION §8.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +9,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 
 use super::rules::MAX_SETTLEMENT_LAG_DAYS;
-use super::store::KindTotal;
+use super::store::{self, KindTotal, RunSummary};
 use super::workflow::UNRESOLVED;
 
 /// An order and the payment line it was matched to.
@@ -77,7 +78,7 @@ pub struct MatchPage {
     pub next_after: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DateRange {
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
@@ -334,5 +335,112 @@ pub async fn daily(
         run_id,
         as_of,
         days,
+    }))
+}
+
+/// Exceptions of one kind in one workflow status.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct KindStatusTotal {
+    pub kind: String,
+    pub status: String,
+    pub count: i64,
+    pub delta_paise: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MatchRates {
+    /// Same definitions as the daily report, summed over every day.
+    pub orders: Matched,
+    pub batches: Matched,
+    /// Payables: matched to a bank debit, out of every payable the run saw.
+    pub payables: Matched,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct AtRisk {
+    pub count: i64,
+    pub delta_paise: i64,
+    pub by_kind: BTreeMap<String, KindTotal>,
+}
+
+/// Whole-run totals: what a dashboard shows first. Rates are sent as integer pairs so the
+/// API never rounds; the client divides.
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub run: RunSummary,
+    pub match_rate: MatchRates,
+    /// Every exception of the run by kind and current workflow status, including those with
+    /// no business date, which the daily report can't place on a day.
+    pub exceptions: Vec<KindStatusTotal>,
+    /// The `open` and `in_review` part of `exceptions`: what is still at stake.
+    pub at_risk: AtRisk,
+}
+
+/// `None` if the run doesn't exist.
+pub async fn summary(pool: &PgPool, run_id: i64) -> Result<Option<Summary>, sqlx::Error> {
+    let Some(run) = store::get_run(pool, run_id).await? else {
+        return Ok(None);
+    };
+    let Some(daily) = daily(pool, run_id, DateRange::default()).await? else {
+        return Ok(None);
+    };
+    let mut orders = Matched::default();
+    let mut batches = Matched::default();
+    for d in &daily.days {
+        orders.matched += d.orders.matched;
+        orders.eligible += d.orders.eligible;
+        batches.matched += d.batches.matched;
+        batches.eligible += d.batches.eligible;
+    }
+    let payables = Matched {
+        matched: i64::from(run.payables_matched),
+        eligible: i64::from(run.payables_matched) + i64::from(run.payables_unmatched),
+    };
+
+    let exceptions: Vec<KindStatusTotal> = sqlx::query_as::<_, (String, String, i64, i64)>(
+        "SELECT e.kind, coalesce(s.status, 'open') AS status, count(*),
+                coalesce(sum(e.delta_paise), 0)::int8
+         FROM exceptions e
+         LEFT JOIN exception_states s ON s.exception_key = e.exception_key
+         WHERE e.run_id = $1
+         GROUP BY 1, 2
+         ORDER BY 1, 2",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(kind, status, count, delta_paise)| KindStatusTotal {
+        kind,
+        status,
+        count,
+        delta_paise,
+    })
+    .collect();
+
+    let mut at_risk = AtRisk::default();
+    for e in exceptions
+        .iter()
+        .filter(|e| UNRESOLVED.contains(&e.status.as_str()))
+    {
+        at_risk.count += e.count;
+        at_risk.delta_paise += e.delta_paise;
+        let k = at_risk.by_kind.entry(e.kind.clone()).or_insert(KindTotal {
+            count: 0,
+            delta_paise: 0,
+        });
+        k.count += e.count;
+        k.delta_paise += e.delta_paise;
+    }
+
+    Ok(Some(Summary {
+        run,
+        match_rate: MatchRates {
+            orders,
+            batches,
+            payables,
+        },
+        exceptions,
+        at_risk,
     }))
 }

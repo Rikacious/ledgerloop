@@ -1,4 +1,4 @@
-//! `GET /matches` and `GET /reports/daily` (DOCUMENTATION §8).
+//! `GET /matches`, `GET /reports/daily` and `GET /summary` (DOCUMENTATION §8).
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::exceptions::run_or_latest;
 use crate::AppState;
 use crate::error::ApiError;
-use crate::recon::reports::{self, DailyReport, DateRange, MatchPage};
+use crate::recon::reports::{self, DailyReport, DateRange, MatchPage, Summary};
 
 const DEFAULT_PAGE: i64 = 1_000;
 const MAX_PAGE: i64 = 10_000;
@@ -84,6 +84,23 @@ pub async fn daily(
         to: params.date.or(params.date_to),
     };
     reports::daily(&state.pool, run_id, dates)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound(format!("run {run_id} not found")))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryParams {
+    run_id: Option<i64>,
+}
+
+pub async fn summary(
+    State(state): State<AppState>,
+    Query(params): Query<SummaryParams>,
+) -> Result<Json<Summary>, ApiError> {
+    let run_id = run_or_latest(&state, params.run_id).await?;
+    reports::summary(&state.pool, run_id)
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("run {run_id} not found")))

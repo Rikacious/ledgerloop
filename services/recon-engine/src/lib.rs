@@ -65,6 +65,7 @@ pub fn app(state: AppState) -> Router {
         .route("/exceptions/{id}/events", get(routes::exceptions::events))
         .route("/matches", get(routes::reports::matches))
         .route("/reports/daily", get(routes::reports::daily))
+        .route("/summary", get(routes::reports::summary))
         .route(
             "/payables",
             post(routes::payables::create).get(routes::payables::list),
