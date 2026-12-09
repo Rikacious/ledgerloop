@@ -18,6 +18,7 @@ from recon_eval.invoices import (
     load_raw,
     load_truth,
     percentile,
+    reassess,
     run_set,
     to_dict,
     to_markdown,
@@ -183,3 +184,31 @@ def test_percentile_is_nearest_rank():
     assert percentile([30, 10, 20], 0.5) == 20
     assert percentile(list(range(1, 101)), 0.95) == 95
     assert percentile([7], 0.95) == 7
+
+
+def test_scoring_reads_the_normalised_fields_and_reassess_reproduces_a_run(eval_set, tmp_path):
+    """Every PDF's date returned as printed (the local model's slip). The pipeline reads it day
+    first, so the stored fields are right and score 100%. Re-assessing a record saved before
+    normalisation existed (no `fields`, the old status) gives exactly what a fresh run gives."""
+
+    def printed_dates(r, x):
+        text = r["invoice_date_text"]
+        return with_read(x, "invoice_date", text, evidence=text)
+
+    raw = tmp_path / "raw.jsonl"
+    run(eval_set, answers(eval_set, printed_dates), raw)
+    fresh = load_raw(raw)
+    assert any(r["changes"] for r in fresh.values())
+    r = report(eval_set, raw)
+    assert r.fields["invoice_date"]["all"].rate == 1.0
+    assert r.reviewed == 6 * PER_PROBLEM  # only the injected problems
+
+    old = tmp_path / "old.jsonl"
+    with old.open("w", encoding="utf-8") as f:
+        for rec in fresh.values():
+            rec = {k: v for k, v in rec.items() if k not in ("fields", "changes")}
+            f.write(json.dumps({**rec, "status": "needs_review", "reasons": []}) + "\n")
+    redone = {r["file"]: r for r in reassess(eval_set, load_raw(old))}
+    for name, rec in fresh.items():
+        for k in ("status", "reasons", "fields", "changes", "extraction"):
+            assert redone[name][k] == rec[k], (name, k)

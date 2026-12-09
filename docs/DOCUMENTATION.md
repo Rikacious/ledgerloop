@@ -646,7 +646,9 @@ Code: `services/invoice-extractor/src/invoice_extractor/extract/`. One file goes
 file bytes ─ sha256 ─► cache? ──hit──────────────────────────────┐
                          │ miss                                   │
                          ▼                                        ▼
-               rate limiter ─► Provider.extract ─► cache.put ─► parse (convert.py)
+               rate limiter ─► Provider.extract ─► cache.put ─► normalise (normalize.py)
+                                                                  │
+                                                       parse (convert.py)
                                                                   │
                     GST rules (§7.8) ◄────────────────────────────┘
                     evidence check (PDF text layer)
@@ -721,6 +723,15 @@ All three real providers send the same system prompt and the same JSON schema, a
   - There are no length or range constraints, which aren't supported. A test checks both.
 
 **Prompt** (`prompt.py`, `PROMPT_VERSION = "v1"`, part of the cache key). The main instruction: *report exactly what is printed, even when it looks wrong; never correct, compute or complete a value*. A model that fixes a wrong total would hide exactly the error the GST rules exist to catch. The prompt also defines the three confidence levels and asks for the shortest evidence (the number itself, the date as printed).
+
+**Normalisation** (`normalize.py`, decision 39). Code, not the model, fixes two systematic slips measured on the local model (§13), so every provider gets the same treatment:
+- **A date copied as printed** is read **day first**, the Indian convention: `02/11/2026`, `02-11-2026`, `02.11.2026` (the same separator twice), `02 Nov 2026`, `2 November, 2026`. A 2-digit year, an unknown month or an impossible date is left alone, so parsing still reports it as `unreadable_value`.
+- **A tax head the invoice doesn't print is cleared.** With a PDF text layer, a head whose label (`CGST`, `SGST` or `UTGST`, `IGST`) appears nowhere in the text can't have been charged, so the model's value for it, in the totals and on every line, becomes null (not charged).
+  - A printed head is never touched. A supplier who charged CGST + SGST on an inter-state supply printed those labels, so the `tax_heads` rule still fails (tested on the generator's `wrong_tax_split` invoices).
+  - A scan (no text layer), or a text layer that names no tax head at all, is left unchanged.
+- **Fields a reviewer has corrected are skipped**, so a correction is never undone.
+- **Kept and recorded:** the model's output is stored unchanged, in `extractions`, which is also the cache. The normalised copy is the invoice's `fields`, what the rules, the evidence check and approval use. Every change (field, before, after, why) goes into the invoice's `uploaded` or `corrected` event.
+- **How it fits the prompt's rule** ("never correct a value"): a wrong *printed* amount still reaches the rules unchanged. Normalisation only re-spells a date, and drops a value the page provably doesn't carry.
 
 **Parsing** (`convert.py`). Text → `GstInvoice`, using `parse_amount` and `parse_rate_bp` (§7.8):
 - a null tax-head total is 0;
@@ -1602,6 +1613,8 @@ uv run invoice-eval score --set data/invoice-eval --raw raw-opus.jsonl --raw ...
   - A `config` error (key, model, request) stops the run. An `unavailable` file is recorded and retried by `--resume`.
 - **`score`** reads only the raw files, so re-scoring never costs anything and gives the same report each time (tested).
 
+**Re-assessing saved runs.** Everything after the model call (normalisation, parsing, rules, evidence, review) is deterministic. So `invoice-eval reassess --set S --raw old.jsonl --out new.jsonl` re-runs it on the saved extractions with the current code: no model call, and timing, tokens and cost stay as measured. A record keeps the model's output (`extraction`) and the pipeline's result (`fields`, `changes`). `score` reads `fields`, so it measures what the system stores. A record saved before normalisation existed has no `fields` and is scored on `extraction`.
+
 **Free providers** (decision 38). `--provider ollama` or `--provider gemini` runs the same pipeline on a local model or Gemini's free tier. No budget or `--max-usd` is needed, and every call costs 0. The model defaults per provider (`qwen2.5vl:7b`, `gemini-3.5-flash-lite`), and Ollama runs one file at a time by default (`--concurrency 1`), because a single local GPU gains nothing from parallel calls. Gemini is for this synthetic set only (`--gemini-tier paid` is refused).
 
 ```sh
@@ -1866,6 +1879,7 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 | 36 | The dashboard reads one summary endpoint, `GET /summary`, which returns integer `{matched, eligible}` pairs and exceptions by kind and current status | Compute totals in the browser from `/reports/daily` and `/recon-runs/{id}` | The daily report groups by business date, so exceptions without one would drop out, and `/recon-runs/{id}` counts every status. Keeping the arithmetic in one tested query stops the dashboard from re-implementing business rules. Integer pairs leave rounding to the display | 2026-12-09 |
 | 37 | The dashboard is served by nginx, which proxies both APIs under one origin (`/api/recon`, `/api/extractor`), resolving them per request | CORS on both services; recon-engine serving the static files | No backend change and no allowed-origin settings to keep in step; the browser never makes a cross-origin call. Serving from recon-engine would tie the frontend to one service and still need CORS for the extractor. Per-request resolution lets nginx start, and the other panels work, when a service is down | 2026-12-09 |
 | 38 | With no budget for paid API calls, invoice extraction is measured with a **local model through Ollama** (`qwen2.5vl:7b`, Q4_K_M), behind the same `Provider` interface, with the same prompt and JSON schema, at temperature 0. A Gemini free-tier provider is added for synthetic invoices only. `LLM_PROVIDER` selects the provider; Claude stays the default in code, but its accuracy is unmeasured | Paid Claude runs (the plan in §12.5); Gemini's free tier as the main measurement; text-layer-only input for PDFs; a smaller model that fits in 6 GB of VRAM (`qwen2.5vl:3b`, `gemma3:4b`) | The developer can't pay for any API. A local model costs ₹0 per invoice, needs no key, and keeps invoices on the machine. Gemini's free tier may use prompts to improve Google's products, so it can't be the path for real invoices. qwen2.5vl:7b is the strongest of the small vision models at reading documents and following a schema; it doesn't fit 6 GB, so about half runs on the CPU, which costs latency, not accuracy. PDFs go as text layer plus page images, closest to what Claude gets | 2026-12-09 |
+| 39 | A deterministic **normalisation step** between the model and the GST rules: dates read day first; a tax head cleared when its label isn't printed in the PDF text. The model's output is kept unchanged; changes are recorded | A prompt change; clearing CGST/SGST whenever CGST = SGST = IGST on a line (a pattern check); reading dates day first only when unambiguous (a day above 12 or a month name) | Both slips are systematic, so code fixes them for every model, and they're testable offline; a prompt change is model-specific and can't be verified without new runs. The pattern check would also work on scans, but it rewrites amounts from arithmetic alone and could hide a real double charge. The label check can't hide a wrong tax split, because the supplier printed those labels. Day-first is the Indian convention; unambiguous-only would still send about 40% of dates (days 1–12) to review. Checked on a new seed (2028) first; the held-out set is re-scored once, with the finished step | 2026-12-09 |
 
 ## 15. Security and privacy
 

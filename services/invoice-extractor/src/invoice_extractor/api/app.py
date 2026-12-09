@@ -13,6 +13,7 @@ GET   /health
 import asyncio
 import contextlib
 import logging
+from dataclasses import asdict
 from typing import Literal
 
 import httpx
@@ -243,9 +244,7 @@ def create_app(
                                 data,
                                 status_for(reasons),
                                 extraction_id,
-                                Jsonb(outcome.extraction.model_dump())
-                                if outcome.extraction
-                                else None,
+                                Jsonb(outcome.fields.model_dump()) if outcome.fields else None,
                                 store.rules_json(outcome.rule_results),
                                 key["supplier_gstin"],
                                 key["financial_year"],
@@ -261,7 +260,11 @@ def create_app(
                             conn,
                             invoice_id,
                             "uploaded",
-                            detail={"status": status_for(reasons), "reasons": len(reasons)},
+                            detail={
+                                "status": status_for(reasons),
+                                "reasons": len(reasons),
+                                "normalized": [asdict(c) for c in outcome.changes],
+                            },
                         )
                     return await load(conn, invoice_id)
                 except psycopg.errors.UniqueViolation as e:
@@ -346,7 +349,7 @@ def create_app(
                            updated_at = now()
                        WHERE id = %s""",
                     (
-                        Jsonb(x.model_dump()),
+                        Jsonb(a.fields.model_dump()),
                         sorted(corrected),
                         store.rules_json(a.rule_results),
                         status_for(reasons),
@@ -365,7 +368,11 @@ def create_app(
                     invoice_id,
                     "corrected",
                     body.reviewer,
-                    {"fields": sorted(body.fields), "lines": body.lines is not None},
+                    {
+                        "fields": sorted(body.fields),
+                        "lines": body.lines is not None,
+                        "normalized": [asdict(c) for c in a.changes],
+                    },
                 )
             return await load(conn, invoice_id)
 

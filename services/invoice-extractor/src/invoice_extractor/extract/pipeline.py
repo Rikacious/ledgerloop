@@ -1,6 +1,6 @@
 """One invoice file through the whole pipeline:
 
-    sha256 -> cache? -> (rate limit) provider -> cache -> parse -> GST rules
+    sha256 -> cache? -> (rate limit) provider -> cache -> normalise -> parse -> GST rules
            -> evidence check (PDF text layer) -> confidence -> review decision
 
 The duplicate-bill check is not here: it needs the database (service layer).
@@ -15,6 +15,7 @@ from invoice_extractor.extract.cache import ExtractionCache
 from invoice_extractor.extract.convert import Unreadable, to_gst_invoice
 from invoice_extractor.extract.cost import cost_micro_usd, micro_usd_to_paise
 from invoice_extractor.extract.evidence import evidence_misses, pdf_text
+from invoice_extractor.extract.normalize import Change, normalize_extraction
 from invoice_extractor.extract.prompt import PROMPT_VERSION
 from invoice_extractor.extract.provider import (
     REVIEWABLE,
@@ -43,7 +44,9 @@ class Outcome:
     prompt_version: str
     status: str
     reasons: list[Reason]
-    extraction: InvoiceExtraction | None = None
+    extraction: InvoiceExtraction | None = None  # the model's output, as returned (cached)
+    fields: InvoiceExtraction | None = None  # after normalize_extraction: what is stored
+    changes: list[Change] = field(default_factory=list)  # what normalisation altered
     invoice: GstInvoice | None = None
     rule_results: list[RuleResult] = field(default_factory=list)
     served_model: str = ""
@@ -61,6 +64,8 @@ def sha256_hex(data: bytes) -> str:
 
 @dataclass
 class Assessment:
+    fields: InvoiceExtraction
+    changes: list[Change]
     invoice: GstInvoice | None
     rule_results: list[RuleResult]
     reasons: list[Reason]
@@ -73,29 +78,28 @@ def assess(
     media_type: str,
     corrected: frozenset[str] = frozenset(),
 ) -> Assessment:
-    """Everything after the model call: parse, GST rules, confidence, evidence. Also run
-    when a reviewer corrects fields, with `corrected` naming the fields they changed."""
+    """Everything after the model call: normalise, parse, GST rules, confidence, evidence.
+    Also run when a reviewer corrects fields, with `corrected` naming the fields they changed
+    (normalisation leaves those alone). Deterministic: re-running it costs no model call."""
+    text = pdf_text(data) if media_type == "application/pdf" else None
+    fields, changes = normalize_extraction(x, text, corrected)
     reasons: list[Reason] = []
     invoice = None
     rule_results: list[RuleResult] = []
     try:
-        invoice = to_gst_invoice(x)
+        invoice = to_gst_invoice(fields)
     except Unreadable as e:
         reasons += [Reason("unreadable_value", f, why) for f, why in e.problems]
     if invoice is not None:
         rule_results = validate(invoice)
         reasons += rule_reasons(rule_results)
-    reasons += confidence_reasons(x)
-    text_layer = False
-    if media_type == "application/pdf":
-        text = pdf_text(data)
-        text_layer = text is not None
-        if text is not None:
-            reasons += [
-                Reason("evidence_not_found", f, why)
-                for f, why in evidence_misses(x, text, corrected)
-            ]
-    return Assessment(invoice, rule_results, reasons, text_layer)
+    reasons += confidence_reasons(fields)
+    if text is not None:
+        reasons += [
+            Reason("evidence_not_found", f, why)
+            for f, why in evidence_misses(fields, text, corrected)
+        ]
+    return Assessment(fields, changes, invoice, rule_results, reasons, text is not None)
 
 
 class Extractor:
@@ -156,6 +160,7 @@ class Extractor:
             cost_micro_usd=cost,
         )
         a = assess(result.extraction, data, media_type)
+        outcome.fields, outcome.changes = a.fields, a.changes
         outcome.invoice, outcome.rule_results = a.invoice, a.rule_results
         outcome.reasons, outcome.text_layer = a.reasons, a.text_layer
         outcome.status = status_for(a.reasons)

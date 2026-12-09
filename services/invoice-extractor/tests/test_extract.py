@@ -375,7 +375,8 @@ def test_doubt_goes_to_review(invoice_dir, truth) -> None:
 def test_unreadable_values_are_reported_by_field(invoice_dir, truth) -> None:
     r = _clean_pdf(truth)
     x = with_read(extraction_from_truth(r), "grand_total", "12,3,4.00")
-    x = with_read(x, "invoice_date", "17/10/2026", evidence=r["invoice_date_text"])
+    # A 2-digit year is ambiguous: still unreadable after normalisation (normalize.py).
+    x = with_read(x, "invoice_date", "17/10/26", evidence=r["invoice_date_text"])
     out = run(extractor(FakeProvider(lambda d, m: x)).run(load(invoice_dir, r), r["media_type"]))
     unreadable = {x.field for x in out.reasons if x.code == "unreadable_value"}
     assert unreadable == {"grand_total", "invoice_date"}

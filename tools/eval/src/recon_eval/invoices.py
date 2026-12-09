@@ -11,6 +11,13 @@ Three steps, so a paid call is never repeated (DOCUMENTATION §12.5):
         spend past --max-usd;
     invoice-eval score --set data/invoice-eval --raw raw-opus.jsonl [--raw ...] [--json out]
         scores saved results; never calls the API.
+    invoice-eval reassess --set data/invoice-eval --raw raw-opus.jsonl --out raw-opus-v2.jsonl
+        re-runs everything after the model call (normalise, rules, evidence, review) on the
+        saved extractions, with today's code; never calls the API.
+
+A record keeps the model's own output (`extraction`) and what the pipeline made of it
+(`fields`, after normalisation, with `changes`). Scoring reads `fields`, so it measures what
+the system stores; older records without it are scored on `extraction`.
 
 `run --fake` uses the extractor's FakeProvider (a perfect reader of the answer key): no key,
 no cost. It is how the scorer itself is tested.
@@ -40,10 +47,10 @@ from invoice_extractor.extract.cost import (
     parse_usd_inr,
 )
 from invoice_extractor.extract.fake import provider_from_dir
-from invoice_extractor.extract.pipeline import Extractor
+from invoice_extractor.extract.pipeline import Extractor, assess
 from invoice_extractor.extract.provider import Hop, Provider, ProviderError
 from invoice_extractor.extract.ratelimit import RateLimiter
-from invoice_extractor.extract.review import NEEDS_REVIEW
+from invoice_extractor.extract.review import NEEDS_REVIEW, status_for
 from invoice_extractor.extract.schema import KEY_FIELDS, InvoiceExtraction
 from invoice_extractor.gst.gstin import normalize
 from invoice_extractor.gst.money import parse_amount, parse_rate_bp
@@ -97,6 +104,8 @@ def _record(file: str, media_type: str, model: str, outcome=None, error=None) ->
         "status": outcome.status,
         "reasons": [asdict(r) for r in outcome.reasons],
         "extraction": outcome.extraction.model_dump() if outcome.extraction else None,
+        "fields": outcome.fields.model_dump() if outcome.fields else None,
+        "changes": [asdict(c) for c in outcome.changes],
         "served_model": outcome.served_model,
         "hops": [asdict(h) for h in outcome.hops],
         "latency_ms": outcome.latency_ms,
@@ -249,6 +258,26 @@ async def run_set(
     return result
 
 
+def reassess(set_dir: Path, records: dict[str, dict]) -> list[dict]:
+    """Each saved record with the pipeline's post-model steps re-run on its `extraction`
+    (exactly `Extractor.run`'s `assess` call). Timing, tokens and cost are kept as measured."""
+    out = []
+    for r in records.values():
+        if r["ok"] and r.get("extraction") is not None:
+            x = InvoiceExtraction.model_validate(r["extraction"])
+            a = assess(x, (set_dir / r["file"]).read_bytes(), r["media_type"])
+            r = {
+                **r,
+                "status": status_for(a.reasons),
+                "reasons": [asdict(x) for x in a.reasons],
+                "fields": a.fields.model_dump(),
+                "changes": [asdict(c) for c in a.changes],
+                "text_layer": a.text_layer,
+            }
+        out.append(r)
+    return out
+
+
 # ---------------------------------------------------------------------------------------
 # Scoring
 # ---------------------------------------------------------------------------------------
@@ -396,6 +425,13 @@ class InvoiceScore:
     stop: str
 
 
+def scored_extraction(r: dict) -> InvoiceExtraction | None:
+    """What is scored: the stored fields (after normalisation), or for a record saved
+    before normalisation existed, the model's output."""
+    scored = r.get("fields") or r.get("extraction")
+    return InvoiceExtraction.model_validate(scored) if scored is not None else None
+
+
 def score_invoices(truth: list[dict], records: dict[str, dict]) -> list[InvoiceScore]:
     """Per invoice, in answer-key order. The duplicate-bill check, which the service makes in
     the database, is applied here in the same order the files were uploaded."""
@@ -435,8 +471,8 @@ def score_invoices(truth: list[dict], records: dict[str, dict]) -> list[InvoiceS
         reviewed = r["status"] == NEEDS_REVIEW
         wrong: list[str] = []
         wrong_key: list[str] = []
-        if r["extraction"] is not None:
-            x = InvoiceExtraction.model_validate(r["extraction"])
+        x = scored_extraction(r)
+        if x is not None:
             for f in score_fields(t, x):
                 if not f.correct:
                     wrong.append(f.field)
@@ -524,9 +560,9 @@ def build_report(model: str, truth: list[dict], records: dict[str, dict]) -> Mod
     calibration = {c: Tally() for c in ("high", "medium", "low")}
     for s in scores:
         r = records[s.file]
-        if not s.ok or r["extraction"] is None:
+        x = scored_extraction(r) if s.ok else None
+        if x is None:
             continue
-        x = InvoiceExtraction.model_validate(r["extraction"])
         for f in score_fields(by_file[s.file], x):
             media = "scan" if s.scan else "pdf"
             per = fields.setdefault(f.field, {"all": Tally(), "pdf": Tally(), "scan": Tally()})
@@ -767,6 +803,13 @@ def main(argv: list[str] | None = None) -> int:
     score.add_argument("--json", type=Path)
     score.add_argument("--usd-inr", default=DEFAULT_USD_INR)
 
+    again = sub.add_parser(
+        "reassess", help="re-run the post-model pipeline on saved extractions (no API calls)"
+    )
+    again.add_argument("--set", type=Path, required=True)
+    again.add_argument("--raw", type=Path, required=True)
+    again.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # "₹" on a Windows console
@@ -817,6 +860,18 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.raw}, {result.errors} unavailable, {result.stopped_at_budget} not started "
             f"(budget); spent ${result.spent_micro_usd / 1e6:.4f}"
         )
+        return 0
+
+    if args.command == "reassess":
+        if args.out.resolve() == args.raw.resolve():
+            parser.error("--out must differ from --raw: the measured run is kept as it is")
+        records = load_raw(args.raw)
+        if not records:
+            parser.error(f"{args.raw} has no results")
+        rows = reassess(args.set, records)
+        args.out.write_text("".join(f"{json.dumps(r)}\n" for r in rows), encoding="utf-8")
+        changed = sum(bool(r.get("changes")) for r in rows)
+        print(f"{len(rows)} records re-assessed into {args.out}; normalisation changed {changed}")
         return 0
 
     paise_per_usd = parse_usd_inr(args.usd_inr)
