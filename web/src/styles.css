@@ -1,0 +1,56 @@
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #1c2430;
+  --muted: #677283;
+  --line: #e3e6eb;
+  --accent: #2f6fdb;
+  --warn: #b4441b;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12161c;
+    --panel: #1b2129;
+    --text: #e6e9ee;
+    --muted: #96a0ae;
+    --line: #2c343f;
+    --accent: #6c9cf0;
+    --warn: #f08a62;
+  }
+}
+body { margin: 0; }
+main { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
+header h1 { margin: 0; font-size: 1.5rem; }
+header p { margin: 4px 0 20px; }
+h2 { font-size: 1rem; margin: 0 0 12px; }
+.muted { color: var(--muted); }
+.run-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 16px; }
+.at-risk { color: var(--warn); font-weight: 600; margin-left: auto; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+.panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.panel-head h2 { margin: 0; }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+thead th { color: var(--muted); font-weight: 500; }
+tfoot th, tfoot td { font-weight: 600; border-bottom: none; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rates th small { display: block; color: var(--muted); font-weight: 400; font-size: 0.8rem; }
+.rate { font-size: 1.15rem; font-weight: 600; }
+.bar-cell { width: 30%; }
+.bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+.bar-fill { height: 100%; background: var(--accent); }
+.clickable { cursor: pointer; }
+.clickable:hover { background: var(--bg); }
+.detail td { background: var(--bg); }
+.reasons { margin: 0; padding-left: 18px; }
+.tag { margin-left: 6px; font-size: 0.75rem; padding: 1px 6px; border-radius: 4px; background: var(--warn); color: #fff; }
+.pager { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.empty { color: var(--muted); }
+.problem { color: var(--warn); }
+button, select { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+button:disabled { opacity: 0.5; cursor: default; }
+code { font-size: 0.85em; }

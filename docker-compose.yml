@@ -84,5 +84,15 @@ services:
       db:
         condition: service_healthy
 
+  # Dashboard (React, built into nginx). nginx proxies /api/recon -> api and
+  # /api/extractor -> extractor on the same origin, so no service needs CORS.
+  web:
+    build: ./web
+    image: ledgerloop/web
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+
 volumes:
   pgdata:

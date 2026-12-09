@@ -74,7 +74,8 @@ Week 3:
 - Many-to-one matching (Stage 4): a bank credit without a UTR that pays several settlement batches is matched by day totals, then by an exact subset-sum that must have exactly one solution ([§7.3](#73-many-to-one-settlement-matching)).
 - Background jobs: `POST /reconciliations` queues a reconciliation that a worker process runs; `GET /jobs/{id}` reports its status and result. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold leases renewed by heartbeats, retry with exponential backoff, and recover runs left behind by a crashed worker ([§7.6](#76-background-jobs)).
 - Exception workflow: `GET /exceptions` (filter by run, kind and status), `PATCH /exceptions/{id}` (status, assignee, note) with an event history. A status belongs to the stable `exception_key`, so "resolved" carries over to later runs ([§7.5](#75-exceptions-workflow)).
-- `GET /matches` (order, batch and payable matches of a run) `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) and `GET /summary` (whole-run totals for the dashboard) ([§8](#8-api-reference)).
+- `GET /matches` (order, batch and payable matches of a run), `GET /reports/daily` (auto-match rate and ₹ at risk per IST day) and `GET /summary` (whole-run totals for the dashboard) ([§8](#8-api-reference)).
+- Dashboard (`web/`, React): auto-match rate for orders, batches and payables; exceptions by kind with ₹ at stake (open + in review, or all statuses); and the invoice review queue with each invoice's reasons. Served by nginx on :3000, which proxies both APIs on the same origin ([§7.11](#711-dashboard)).
 - Scale, measured at 1M orders (§13):
   - imports load with `COPY` through a staging table and skip duplicates with an anti-join under a per-kind lock: 39.0 s for 1,001,000 orders;
   - a full reconciliation takes 11.9 s (median of 3), with ~980 MB peak memory;
@@ -890,6 +891,28 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 - `/matches?type=payable` pages and filters by date.
 
 **Measured accuracy** is in §13; the scoring method is in §12.4. On three 1,000-payable test sets, 2,297 of 2,301 expected matches were correct, with no wrong matches. At 5× the invoice density, combined payments degrade (72.7%), but every match made is still the right debit.
+
+### 7.11 Dashboard
+
+`web/` is a Vite + React + TypeScript app with no UI or chart library: three panels in plain CSS.
+
+| Panel | Source | Shows |
+|---|---|---|
+| Auto-match rate | `GET /summary` | orders, settlement batches and payables as `matched / eligible`, the % and a bar |
+| Exceptions by kind | `GET /summary` | count and ₹ at stake per kind, largest ₹ first, with a total. "open + in review" (the default, `at_risk`) or all statuses |
+| Invoice review queue | extractor `GET /invoices?status=needs_review` | GSTIN, invoice number, date, total, reason count and duplicate tag. A row opens its reasons (`GET /invoices/{id}`). Keyset pages: next follows `next_after_id`, previous pops a stack of cursors |
+
+**Read-only on purpose.** Approving invoices and resolving exceptions stay in the APIs, so the dashboard has no write path and no auth to get wrong. Adding them means adding authentication first (§16).
+
+**Same origin.** The browser calls `/api/recon/*` and `/api/extractor/*`. In the container, nginx (`web/nginx.conf`) strips the prefix and proxies to `api:8080` and `extractor:8090`; in development, Vite's proxy does the same (`web/vite.config.ts`). Neither service needs CORS (decision 37).
+- nginx resolves the upstreams per request through Docker's DNS (`resolver 127.0.0.11`). With a fixed `proxy_pass http://extractor:8090`, nginx refuses to start when that service isn't running. With the resolver, only that panel fails, with a 502, shown as "invoice-extractor is not reachable" (measured: `/api/extractor/health` → 502 with the extractor stopped, while `/api/recon/summary` → 200).
+- Each panel loads and fails on its own, so one service down never blanks the page.
+
+**Money** is formatted from integer paise with integer arithmetic only (`web/src/money.ts`): Indian grouping (₹1,23,456.78), and rates rounded half up to 0.01% from the integer pair. JSON numbers are exact up to 2^53 − 1 paise (about ₹90 lakh crore); `formatPaise` throws above that rather than show a wrong figure. Bar widths are the only float, and only for display.
+
+**Checks:** `npm run lint` (`tsc --noEmit`, strict), `npm test` (vitest, 13 tests on `money.ts`: grouping, zero, sign, the largest safe integer, refusing non-integers, rate rounding, nothing eligible), `npm run build`. CI job `web` runs all three. The panels themselves have no automated tests; they are checked by the demo (§10).
+
+**Build:** `web/Dockerfile` builds with `node:22-alpine` and serves `dist/` from `nginx:1.29-alpine`; compose service `web` on port 3000.
 
 ## 8. API reference
 
@@ -1730,6 +1753,7 @@ Their 163 payables stayed unmatched. That cascades into 17 false `overdue_payabl
 | 34 | TDS is recognised on the taxable value at 0.1 / 1 / 2 / 10%, within ₹1, so payables carry `taxable_paise` (optional in the API) | Exact totals only, with TDS-deducted payments reported as mismatches | Indian B2B payments are routinely made net of TDS, so exact-only matching would flood the queue with false mismatches. The ₹1 tolerance accepts TDS rounded to the paisa or the rupee without knowing the payer's rule. The field is optional so an older extractor's outbox rows still deliver | 2026-12-08 |
 | 35 | Payable-matching parameters: a 0–120-day window after the invoice date; due after 45 days (the MSMED Act ceiling for micro and small suppliers); a supplier key of 12 letters and digits, at least 4; a reference of at least 6. The test data is a second bank account (`ACC-PAY-01`) generated by `datagen-payments` | Per-supplier credit terms; fuzzy name matching (edit distance); adding supplier payments to the existing bank file | Per-supplier terms need a supplier master the project doesn't have yet (§16). Fuzzy matching would add a threshold to tune, and false positives. A substring of a squashed name is explainable and covers bank truncation. A separate account keeps every existing dataset and result byte-identical | 2026-12-08 |
 | 36 | The dashboard reads one summary endpoint, `GET /summary`, which returns integer `{matched, eligible}` pairs and exceptions by kind and current status | Compute totals in the browser from `/reports/daily` and `/recon-runs/{id}` | The daily report groups by business date, so exceptions without one would drop out, and `/recon-runs/{id}` counts every status. Keeping the arithmetic in one tested query stops the dashboard from re-implementing business rules. Integer pairs leave rounding to the display | 2026-12-09 |
+| 37 | The dashboard is served by nginx, which proxies both APIs under one origin (`/api/recon`, `/api/extractor`), resolving them per request | CORS on both services; recon-engine serving the static files | No backend change and no allowed-origin settings to keep in step; the browser never makes a cross-origin call. Serving from recon-engine would tie the frontend to one service and still need CORS for the extractor. Per-request resolution lets nginx start, and the other panels work, when a service is down | 2026-12-09 |
 
 ## 15. Security and privacy
 
