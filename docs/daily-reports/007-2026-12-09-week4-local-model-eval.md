@@ -3,7 +3,7 @@
 - **Date:** 2026-12-09
 - **Build-plan week:** 4 (step 6, the Definition of Done)
 - **Commits:** `96354ab`, plus this session-end docs commit
-- **CI:** not pushed yet
+- **CI:** pushed; [run 48323026602](https://github.com/Rikacious/ledgerloop/actions/runs/48323026602) green
 
 # What was built, and why
 

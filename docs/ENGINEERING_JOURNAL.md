@@ -37,6 +37,7 @@
 | [J-017](#j-017-vitest-failed-every-suite-from-a-lowercase-drive-path) | 2026-12-09 | 5 | web | vitest 5: `Cannot read properties of undefined (reading 'config')` from `c:\…`, fine from `C:\…` | worked around (cause unconfirmed) | < 15 min |
 | [J-018](#j-018-at-5-invoice-density-combined-payments-stopped-matching) | 2026-12-08 | 5 | matcher | Stress set at 5× density: combined payments 72.7% (69 over the cap, 9 ambiguous), 71 false exceptions, 0 wrong matches | documented (fails safe) | 15–30 min |
 | [J-019](#j-019-no-api-budget-the-extraction-eval-moved-to-a-local-model) | 2026-12-09 | 4 | extractor | No budget for any paid API: the week 4 accuracy report couldn't run on Claude; added Ollama and Gemini free-tier providers and measured a local 7B model | resolved (decision 38) | 30–60 min |
+| [J-020](#j-020-the-local-models-two-systematic-slips-sent-95-of-invoices-to-review) | 2026-12-09 | 4 | extractor | Two systematic slips (dates as printed, CGST/SGST on inter-state invoices) sent 95% of invoices to review; a deterministic normalisation step, checked on a new seed first | resolved (decision 39) | 1–2 h |
 
 ## Session log
 
@@ -49,6 +50,7 @@
 | 2026-12-08 (2) | Week 4 steps 1–3 and half of step 4 (commits `5bb818a` … `12dd9de`, not pushed): synthetic GST invoice generator (5 layouts, JPEG scans, 6 problems at exact counts, truth JSONL); hand-written GST rules and paise parser with hypothesis tests; LLM extraction pipeline (provider interface, Anthropic provider with structured output, effort and fallbacks, evidence check, cache, rate limit, micro-USD cost, review decision); FastAPI service with `extractor` schema, duplicate-bill unique index, review queue, approve + outbox in one transaction, outbox sender. Decisions 27–31. Tests: 268 Python (14 against a real Postgres), no API key needed. | Answer-key bugs in the generator (J-013); anthropic 2.x uses `httpx2` (J-014). No `ANTHROPIC_API_KEY` on this machine yet: the paid eval (step 6) waits for it and for a spend approval. | Finish step 4: Dockerfile, compose `extractor` service on :8090, end-to-end check. Then step 5 (recon-engine `POST /payables`) and step 6 (eval). |
 | 2026-12-08 (3) – 2026-12-09 | Week 4 steps 4–5 and step 6 part 1; week 5 complete (commits `ddf6a91` … this commit). Extractor in compose; `POST/GET /payables`; payables generator, stage 5 payable matching and `payables-eval` (2,297 / 2,301 on three 1,000-payable sets, 0 wrong debits; 72.7% combined at 5× density, J-018); `invoice-eval` built and tested offline; `GET /summary`; React dashboard behind nginx; `scripts/demo.sh` (37 s, 24 s with `--reset`); DOCUMENTATION TODOs filled; Top 5 interview stories; CV bullets. Journal J-015 to J-018. Pushed up to `debc678`; CI green. | No API credentials: the paid invoice-eval run (week 4 DoD) can't start (J-016's error is what the SDK raises). vitest's drive-letter problem on Windows (J-017). | Week 4 DoD: sign in (`ant auth login` or `ANTHROPIC_API_KEY` in `.env`), then the free dry run, the approved $2 pilot, and the full-run estimate for approval |
 | 2026-12-09 (2) | Week 4 DoD met with a local model (commit `96354ab` and this session-end commit, not pushed). No API budget (J-019): Ollama provider (`qwen2.5vl:7b`, JSON-schema output, temperature 0, text layer + page images) and a Gemini free-tier provider for synthetic data only, behind the existing interface (decision 38). Full held-out run, 60 invoices: 88.5% of fields, review rate 95%, slip-through 0, p50 113 s, ₹0. Both systematic errors (printed date formats, CGST/SGST filled on inter-state invoices) were caught by review. | Ollama's CUDA 13 runner crashed on this GPU (worked around with `OLLAMA_LLM_LIBRARY=cuda_v12`, §10). The laptop slept for 92 min mid-run; that invoice was re-run. | The build plan is complete. Next: a deterministic date and tax-head normalisation step validated on a new seed, real masked invoices, the README GIF |
+| 2026-12-09 (3) – 2026-12-10 | Normalisation step (commit `d2c7ce1`, results `fc78efa`, pushed; CI green). `normalize.py` between the model and the GST rules: dates read day first, a tax head cleared when its label isn't in the PDF text; raw output kept, changes recorded (decision 39, J-020). `invoice-eval reassess`. New seed 2028 first: 87.4% → 96.6% of fields; then the held-out set re-scored once: 88.5% → 99.3%, review 95.0% → 56.7%, slip-through 0. | The report's per-field table read the raw extraction (fixed in one attempt, J-020). | The README demo GIF (recorded by the developer); optionally, ignoring low confidence on unprinted null heads, checked on a new seed |
 
 ---
 
@@ -1001,6 +1003,60 @@ Putting the LLM behind an interface turned a budget problem into a one-file addi
 
 **AI assistance**
 Claude Code checked Ollama's and Gemini's APIs against their docs and SDK, built both providers and ran the eval. The developer chose the model and the PDF input mode, and asked for Gemini as well.
+
+### J-020: The local model's two systematic slips sent 95% of invoices to review
+
+- **Date:** 2026-12-09
+- **Build-plan week:** 4 (follow-up)
+- **Component:** extractor, invoice-eval
+- **Severity:** moderate (safe, but the extractor automated almost nothing)
+- **Time spent:** 1–2 h (including the 69-minute dev run)
+
+**Context**
+The held-out run in J-019 met week 4's Definition of Done: 88.5% of fields, slip-through 0. But 95.0% of invoices went to review, so a person would still have checked almost every invoice.
+
+**Problem**
+Most misses came from two systematic errors, not random ones:
+- all 44 wrong dates were the right date in its printed format (`02/11/2026` instead of `2026-11-02`);
+- on inter-state invoices the model filled CGST and SGST, whose labels aren't printed, with the IGST amount: 245 lines.
+
+**Investigation**
+- The generator's layouts print only the tax heads an invoice charges, so an inter-state PDF has no `CGST` or `SGST` label anywhere in its text layer.
+- The generator's `wrong_tax_split` problem prints CGST and SGST on an inter-state supply. Any fix must still let `tax_heads` fail on those.
+- The prompt already says "never correct a value", so the fix couldn't be "let the model guess better".
+
+**Root cause**
+A small model's systematic slips. The review rules caught every one, but those catches were most of the review queue.
+
+**Options considered**
+
+| Option | Pros | Cons |
+|---|---|---|
+| Change the prompt | No new code | Model-specific; each try needs a new 1–2 hour run; can't be tested offline |
+| Clear CGST/SGST when CGST = SGST = IGST on a line (a pattern check) | Works on scans too | Rewrites amounts from arithmetic alone; could hide a real double charge |
+| **Clear a head whose label isn't in the PDF text (a label check), chosen** | Can't hide `wrong_tax_split`, because the supplier printed those labels | Does nothing for scans |
+| Read dates day first only when unambiguous (a day above 12, or a month name) | Never misreads a date | About 40% of dates (days 1–12) would still go to review |
+| **Read dates day first, strictly, chosen** | The Indian convention; testable with every generator layout | Wrong for a supplier who prints month first, which the generator never does |
+
+**Resolution**
+`normalize.py` runs between the model and the GST rules (decision 39, commit `d2c7ce1`):
+- The model's raw output is kept unchanged (it is also the cache). The normalised copy becomes the invoice's `fields`, and every change goes into the `uploaded` or `corrected` event.
+- Fields a reviewer corrected are never touched.
+- `invoice-eval reassess` re-runs everything after the model call on saved extractions, so the held-out set could be re-scored without a model call.
+
+Dead end: the first re-score still showed `invoice_date` at 0%. `invoice-eval`'s report built its per-field table from the raw `extraction` in a second place, apart from `score`. The fix was one shared `scored_extraction` helper that both paths use, plus a test that `reassess` reproduces a run.
+
+**Verification**
+The step was written from the held-out errors, so it was checked on a new seed before the held-out set was touched again (DOCUMENTATION §13, M1):
+- **New seed 2028** (30 invoices, a new Ollama run): field accuracy 87.4% → **96.6%**, PDFs 87.8% → **100%**, slip-through 0.
+- **Held-out set, re-scored once:** fields 88.5% → **99.3%**, key fields 80.7% → 98.8%, review 95.0% → **56.7%**, slip-through 0 → 0.
+- 8 new tests in `test_normalize.py`, including `wrong_tax_split` still failing `tax_heads`; 328 Python tests pass.
+
+**Lesson / interview takeaway**
+Fix a model's systematic slips in deterministic code that is testable offline and applies to every provider, and keep the raw output so the fix is auditable. Validate on data you haven't looked at, then touch the held-out set once.
+
+**AI assistance**
+Claude Code analysed the errors, proposed the options, built the step and ran both evaluations. The developer chose the label check and strict day-first dates.
 
 ## Week reviews
 

@@ -2,7 +2,7 @@
 
 > **Report 2 of 3.** Describes the system **as built**. Plans are in `BUILD_PLAN.md`, problems and fixes in `ENGINEERING_JOURNAL.md`, and per-session explainers with interview questions in `daily-reports/`.
 >
-> **Version:** 0.1 · **Last updated:** 2026-12-08
+> **Version:** 0.1 · **Last updated:** 2026-12-10
 
 <!-- HOW TO MAINTAIN THIS FILE
 - Update a section in the same change that alters the behaviour it describes.
