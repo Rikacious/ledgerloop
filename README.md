@@ -31,6 +31,8 @@ One command, on synthetic data, with no API key (the invoice extractor runs in f
 bash scripts/demo.sh        # then open http://localhost:3000
 ```
 
+On Windows, run it from Git Bash. In PowerShell, `bash` starts WSL, whose `docker` may not be connected to Docker Desktop (it failed with `Failed to initialize: protocol not available`); use `& "C:\Program Files\Git\bin\bash.exe" scripts/demo.sh` instead.
+
 It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
 
 ![Dashboard: auto-match rate, exceptions by kind with the amount at stake, and the invoice review queue](docs/img/dashboard.png)

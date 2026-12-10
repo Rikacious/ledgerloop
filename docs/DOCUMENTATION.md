@@ -1186,6 +1186,8 @@ bash scripts/demo.sh            # first time
 bash scripts/demo.sh --reset    # delete the demo's database and start again
 ```
 
+On Windows, run it from Git Bash. In PowerShell, `bash` starts WSL, whose `docker` may not be connected to Docker Desktop (it failed with `Failed to initialize: protocol not available`); use `& "C:\Program Files\Git\bin\bash.exe" scripts/demo.sh` instead.
+
 Then open **http://localhost:3000**. The script:
 1. generates synthetic data into `data/demo/`:
    - `datagen --orders 5000 --days 30 --seed 42`;
