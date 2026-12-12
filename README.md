@@ -33,7 +33,7 @@ bash scripts/demo.sh        # then open http://localhost:3000
 
 On Windows, run it from Git Bash. In PowerShell, `bash` starts WSL, whose `docker` may not be connected to Docker Desktop (it failed with `Failed to initialize: protocol not available`); use `& "C:\Program Files\Git\bin\bash.exe" scripts/demo.sh` instead.
 
-It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
+It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. The dashboard asks for a sign-in: user `reviewer`, and the password the script prints at the end (or `DASHBOARD_PASSWORD` from `.env`). Signed in, you can approve, correct or reject invoices and work through exceptions; each action is recorded under your name. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
 
 ![Dashboard overview: money at risk, match rates, and open problems grouped by area with the amount at stake](docs/img/dashboard.png)
 
