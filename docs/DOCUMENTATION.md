@@ -943,15 +943,21 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 
 ### 7.11 Dashboard
 
-`web/` is a Vite + React + TypeScript app with no UI or chart library: three panels in plain CSS.
+`web/` is a Vite + React + TypeScript app: three pages behind a top bar, with **react-router** for the addresses and hand-written CSS with design tokens (a light and a dark set; decision 41). No UI or chart library.
 
-| Panel | Source | Shows |
-|---|---|---|
-| Auto-match rate | `GET /summary` | orders, settlement batches and payables as `matched / eligible`, the % and a bar |
-| Exceptions by kind | `GET /summary` | count and ₹ at stake per kind, largest ₹ first, with a total. "open + in review" (the default, `at_risk`) or all statuses |
-| Invoice review queue | extractor `GET /invoices?status=needs_review` | GSTIN, invoice number, date, total, reason count and duplicate tag. A row opens its reasons (`GET /invoices/{id}`). Keyset pages: next follows `next_after_id`, previous pops a stack of cursors |
+| Page | Address | Source | Shows |
+|---|---|---|---|
+| Overview | `/` | `GET /summary`; extractor `GET /invoices?status=needs_review&limit=200` | four headline figures (money at risk, orders auto-matched, supplier bills paid, invoices to review; "200+" beyond one page); money at risk by problem, grouped into sales and settlements vs supplier payments, largest ₹ first, with a total; the three match rates with bars. Each problem links to its list with `status=open,in_review`, the same set its count totals |
+| Exceptions | `/exceptions?kind=&status=` | `GET /exceptions` (25 a page), `GET /exceptions/{id}/events` | filters for problem and status, kept in the address (so a view can be bookmarked or shared); a table of problem, reference (order, batch, UTR or bill), business date, ₹, severity and status. A row opens a side panel: what happened, the amount, every reference, and the status history |
+| Invoices | `/invoices?status=` | extractor `GET /invoices` (25 a page), `GET /invoices/{id}` | tabs for needs review, ready to approve, approved, rejected and all; supplier name and GSTIN, number, date, total, and the first reason in words with "+N more". A row opens a side panel: the reasons, every field as read with its confidence and printed text, the lines, the GST checklist and the file |
 
-**Read-only on purpose.** Approving invoices and resolving exceptions stay in the APIs, so the dashboard has no write path and no auth to get wrong. Adding them means adding authentication first (§16).
+- **Side panels** are the native `<dialog>` opened with `showModal()`: the browser traps focus, makes the page behind inert, closes on Esc and returns focus. A click on the backdrop also closes it.
+- **Rows** are opened by one real button per row whose `::after` covers the row, so a click anywhere works and the keyboard reaches each row once.
+- **Paging** is keyset, like the APIs: next follows `next_after_id`, previous pops a stack of cursors, and changing a filter starts again from page 1. The exceptions list is in id order (the API's keyset order), not ₹ order (§16).
+- **Loading, empty and error states** are per panel: grey placeholder rows while loading; a sentence for an empty list; "recon-engine is not reachable" for one service down while the rest of the page works.
+- **Narrow screens:** one column of figures, the navigation scrolls, and wide tables scroll sideways.
+
+**Read-only on purpose, for now.** Approving invoices and resolving exceptions stay in the APIs, so the dashboard has no write path. The chosen next step adds them behind HTTP basic auth at nginx, with the signed-in name recorded as the reviewer (§16).
 
 **Same origin.** The browser calls `/api/recon/*` and `/api/extractor/*`. In the container, nginx (`web/nginx.conf`) strips the prefix and proxies to `api:8080` and `extractor:8090`; in development, Vite's proxy does the same (`web/vite.config.ts`). Neither service needs CORS (decision 37).
 - nginx resolves the upstreams per request through Docker's DNS (`resolver 127.0.0.11`). With a fixed `proxy_pass http://extractor:8090`, nginx refuses to start when that service isn't running. With the resolver, only that panel fails, with a 502, shown as "invoice-extractor is not reachable" (measured: `/api/extractor/health` → 502 with the extractor stopped, while `/api/recon/summary` → 200).
@@ -967,8 +973,8 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 
 **Checks:** `npm run lint` (`tsc --noEmit`, strict, then **oxlint** with the React hooks, accessibility, TypeScript and vitest rules, warnings as errors; `.oxlintrc.json`, decision 40), `npm test`, `npm run build`. CI job `web` runs all three. `npm test` is vitest in jsdom:
 - 13 tests on `money.ts`: grouping, zero, sign, the largest safe integer, refusing non-integers, rate rounding, nothing eligible;
-- 22 tests on `labels.ts` and `format.ts`;
-- 6 component tests (`App.test.tsx`, Testing Library) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the panels render a run; plain-English names and dates; the status filter changes the total; the review queue still works when recon-engine is down; the empty state when there is no run; opening a row loads its reasons.
+- 24 tests on `labels.ts` and `format.ts`;
+- 10 component tests (`App.test.tsx`, Testing Library, each page rendered at its address in a `MemoryRouter`) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the overview's figures, grouping and links; recon-engine down; no run yet; the active navigation link and the not-found page; the exception filters (checked against the exact request); an exception's side panel with its history, and closing it; the review queue's reasons without opening an invoice; the status tabs; an invoice's side panel (reasons, fields, lines, GST checks). jsdom has no `showModal`, so `src/test/setup.ts` adds a stand-in.
 
 **Loading data** (`useLoad.ts`). A hook takes a fetch function and a **key** naming what it loads (`summary`, `queue:0`, `invoice:21`). The effect depends only on that key and a reload counter, so the linter can check the dependency list; the fetch function goes through `useEffectEvent`, so it can close over anything without re-running the effect. "Loading" is derived during render from whether the last settled request matches the current key, so the hook never sets state synchronously inside its effect. A request that a newer one overtakes is aborted.
 
@@ -1358,7 +1364,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Week 5:**
   - payable matching: 13 unit tests in `recon/payable_match.rs`, `tests/payable_matching.rs` against the `datagen-payments` answer key, and `payables-eval` (§12.4);
   - `tests/summary.rs`: `/summary` agrees with the run and the daily report, and follows workflow changes;
-  - the dashboard: 41 vitest tests: 13 on money formatting, 22 on labels and dates, 6 component tests of the panels against a fake API (§7.11);
+  - the dashboard: 47 vitest tests: 13 on money formatting, 24 on labels and dates, 10 component tests of the pages against a fake API (§7.11);
   - `invoice-eval`: 8 offline tests of its scoring and budget guard (§12.5).
 - **Counts (2026-12-09):** 130 Rust tests, 300 Python tests, 13 web tests.
 - **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), four jobs (the first two below, plus *eval* (above) and *web*: `tsc`, oxlint, vitest, `vite build`):
@@ -1922,6 +1928,7 @@ A further rule could ignore confidence on a null head whose label isn't printed.
 | 38 | With no budget for paid API calls, invoice extraction is measured with a **local model through Ollama** (`qwen2.5vl:7b`, Q4_K_M), behind the same `Provider` interface, with the same prompt and JSON schema, at temperature 0. A Gemini free-tier provider is added for synthetic invoices only. `LLM_PROVIDER` selects the provider; Claude stays the default in code, but its accuracy is unmeasured | Paid Claude runs (the plan in §12.5); Gemini's free tier as the main measurement; text-layer-only input for PDFs; a smaller model that fits in 6 GB of VRAM (`qwen2.5vl:3b`, `gemma3:4b`) | The developer can't pay for any API. A local model costs ₹0 per invoice, needs no key, and keeps invoices on the machine. Gemini's free tier may use prompts to improve Google's products, so it can't be the path for real invoices. qwen2.5vl:7b is the strongest of the small vision models at reading documents and following a schema; it doesn't fit 6 GB, so about half runs on the CPU, which costs latency, not accuracy. PDFs go as text layer plus page images, closest to what Claude gets | 2026-12-09 |
 | 39 | A deterministic **normalisation step** between the model and the GST rules: dates read day first; a tax head cleared when its label isn't printed in the PDF text. The model's output is kept unchanged; changes are recorded | A prompt change; clearing CGST/SGST whenever CGST = SGST = IGST on a line (a pattern check); reading dates day first only when unambiguous (a day above 12 or a month name) | Both slips are systematic, so code fixes them for every model, and they're testable offline; a prompt change is model-specific and can't be verified without new runs. The pattern check would also work on scans, but it rewrites amounts from arithmetic alone and could hide a real double charge. The label check can't hide a wrong tax split, because the supplier printed those labels. Day-first is the Indian convention; unambiguous-only would still send about 40% of dates (days 1–12) to review. Checked on a new seed (2028) first, then the held-out set was re-scored once: 88.5% → 99.3% of fields, review 95.0% → 56.7%, slip-through 0 (§13) | 2026-12-09 |
 | 40 | **oxlint** for the dashboard (React hooks, accessibility, TypeScript and vitest rules, warnings as errors) | ESLint + typescript-eslint + eslint-plugin-react-hooks (the usual setup); the same but with TypeScript downgraded to 6.0; ESLint with a second TypeScript 6 installed only for linting | The dashboard uses TypeScript 7, the native compiler, which no longer ships the JavaScript API typescript-eslint needs (8.75 supports TypeScript below 6.1), so ESLint couldn't parse `.tsx`. oxlint parses TypeScript itself, so it doesn't depend on the compiler's version, and it has the hooks rules that mattered. Its first run found three real problems in `useLoad` (a missing `fn` dependency, an uncheckable `...deps` spread, state set synchronously in the effect). Cost: fewer rules than ESLint, and a less familiar tool | 2026-12-12 |
+| 41 | The dashboard's pages: **react-router** for addresses, hand-written CSS with design tokens, side panels on the native `<dialog>` | Tailwind; a component library (Mantine); no dependency (a hand-written hash router); a hand-built modal with its own focus trap | Addresses make a filtered view shareable and the back button work; react-router is the standard and the only new runtime dependency. Plain CSS keeps every line explainable, and tokens give the dark theme for free. A component library looks finished sooner but is a large dependency with a generic look. `<dialog>` with `showModal()` gets focus trapping, inertness, Esc and focus return from the browser, which a hand-built modal gets wrong easily | 2026-12-12 |
 
 ## 15. Security and privacy
 
@@ -1944,7 +1951,7 @@ A further rule could ignore confidence on a null head whose label isn't printed.
 
 - **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
 - **Scope:** CSV files only (no live gateway or bank APIs); one gateway format and one bank format; a single tenant (no merchants, users or permissions); no authentication on either API.
-- **The dashboard is read-only and its panels have no automated tests** (§7.11); it shows the latest run only, with no history or drill-down to individual exceptions.
+- **The dashboard is read-only** (§7.11): approving, rejecting and resolving are done through the APIs. The planned next step adds them behind HTTP basic auth at nginx. It shows the latest run only, with no trend across runs, and lists exceptions in id order rather than by ₹ (sorting by amount needs a keyset on `(delta_paise, id)` in the API).
 - **Next steps:** live gateway and bank feeds; authentication and per-merchant data; a double-entry ledger with export to Tally or Zoho Books; real (masked) invoices in the eval; marketplace settlements (Amazon, Flipkart).
 - **Extraction is measured on a local 7B model only** (decisions 38–39, §13). With the normalisation step, 99.3% of fields on the held-out set, but 56.7% of invoices still go to review:
   - 10 of 60 were sent by the model's own low confidence on a tax head the invoice doesn't print. Ignoring confidence on a null, unprinted head would fix it; it needs checking on a new seed, since it was found on the held-out set.

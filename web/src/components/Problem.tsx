@@ -4,9 +4,9 @@ import { ApiError } from "../api";
 export function Problem({ error, service }: { error: Error; service?: string }) {
   const down = error instanceof ApiError && (error.status === 0 || error.status >= 502);
   return (
-    <p className="problem" role="alert">
-      {down && service ? `${service} is not reachable` : error.message}
-      {down && service && <span className="muted"> ({error.message})</span>}
-    </p>
+    <div className="problem" role="alert">
+      <strong>{down && service ? `${service} is not reachable` : "Something went wrong"}</strong>
+      <span className="muted"> {error.message}</span>
+    </div>
   );
 }

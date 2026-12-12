@@ -54,9 +54,11 @@ describe("review reasons", () => {
   });
 
   it.each([
-    ["invoice_no", "invoice no"],
-    ["lines[0]", "line 1"],
-    ["lines[2].tax_rate", "line 3 tax rate"],
+    ["invoice_no", "Invoice number"],
+    ["cgst_total", "CGST"],
+    ["some_field", "some field"],
+    ["lines[0]", "Line 1"],
+    ["lines[2].tax_rate", "Line 3 tax rate"],
   ])("field %s -> %s", (field, want) => {
     expect(fieldLabel(field)).toBe(want);
   });

@@ -1,55 +1,57 @@
-import { ApiError, fetchSummary } from "./api";
-import { formatCount, formatDate, formatDateTime } from "./format";
-import { formatPaise } from "./money";
-import { Exceptions } from "./panels/Exceptions";
-import { MatchRate } from "./panels/MatchRate";
-import { Problem } from "./panels/Problem";
-import { ReviewQueue } from "./panels/ReviewQueue";
-import { useLoad } from "./useLoad";
+import { Link, NavLink, Outlet, Route, Routes } from "react-router";
+import { Empty } from "./components/ui";
+import { Exceptions } from "./pages/Exceptions";
+import { Invoices } from "./pages/Invoices";
+import { Overview } from "./pages/Overview";
 
-function Recon() {
-  const [load, reload] = useLoad((s) => fetchSummary(s), "summary");
-  if (load.state === "loading") return <p className="muted">Loading the latest run…</p>;
-  if (load.state === "error") {
-    if (load.error instanceof ApiError && load.error.status === 404) {
-      return (
-        <p className="empty">
-          No reconciliation run yet. Import files and <code>POST /reconciliations</code>, or run{" "}
-          <code>bash scripts/demo.sh</code>.
-        </p>
-      );
-    }
-    return <Problem error={load.error} service="recon-engine" />;
-  }
-  const s = load.data;
+function Layout() {
   return (
     <>
-      <div className="run-line">
-        Run <strong>#{s.run.id}</strong> · data up to <strong>{formatDate(s.run.as_of)}</strong>
-        {s.run.finished_at && <> · finished {formatDateTime(s.run.finished_at)}</>}
-        <span className="at-risk">
-          {formatPaise(s.at_risk.delta_paise)} at risk in {formatCount(s.at_risk.count)}{" "}
-          open exceptions
-        </span>
-        <button onClick={reload}>Refresh</button>
-      </div>
-      <div className="grid">
-        <MatchRate summary={s} />
-        <Exceptions summary={s} />
-      </div>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <Link to="/" className="brand" aria-label="LedgerLoop overview">
+            <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+              <rect width="24" height="24" rx="6" />
+              <path d="M7 6v12h10" />
+              <circle cx="16" cy="9" r="2.2" />
+            </svg>
+            <span className="brand-text">LedgerLoop</span>
+          </Link>
+          <nav aria-label="Main">
+            <NavLink to="/" end>
+              Overview
+            </NavLink>
+            <NavLink to="/exceptions">Exceptions</NavLink>
+            <NavLink to="/invoices">Invoices</NavLink>
+          </nav>
+          <span className="env-tag" title="Every figure comes from synthetic data">
+            Demo data
+          </span>
+        </div>
+      </header>
+      <main>
+        <Outlet />
+      </main>
     </>
   );
 }
 
 export function App() {
   return (
-    <main>
-      <header>
-        <h1>LedgerLoop</h1>
-        <p className="muted">Reconciliation and payables, from the latest run</p>
-      </header>
-      <Recon />
-      <ReviewQueue />
-    </main>
+    <Routes>
+      <Route element={<Layout />}>
+        <Route index element={<Overview />} />
+        <Route path="exceptions" element={<Exceptions />} />
+        <Route path="invoices" element={<Invoices />} />
+        <Route
+          path="*"
+          element={
+            <Empty title="Page not found">
+              <Link to="/">Back to the overview</Link>
+            </Empty>
+          }
+        />
+      </Route>
+    </Routes>
   );
 }

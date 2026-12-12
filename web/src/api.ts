@@ -22,15 +22,23 @@ export interface Summary {
   at_risk: KindTotal & { by_kind: Record<string, KindTotal> };
 }
 
+export interface ReasonRef {
+  code: string;
+  field: string | null;
+}
+
 export interface QueueItem {
   id: number;
   status: string;
   file_name: string;
   supplier_gstin: string | null;
+  supplier_name: string | null;
   invoice_no_norm: string | null;
   invoice_date: string | null;
   grand_total_paise: number | null;
   duplicate_of: number | null;
+  /** Problems with the bill first (a failed rule, a duplicate), then doubts about the reading. */
+  reasons: ReasonRef[];
   reason_count: number;
 }
 
@@ -45,9 +53,98 @@ export interface Reason {
   detail: string;
 }
 
+/** One header value as the model read it (after normalisation, or as a reviewer corrected it). */
+export interface ReadValue {
+  value: string | null;
+  confidence: "high" | "medium" | "low";
+  evidence: string | null;
+}
+
+export interface LineRead {
+  description: string;
+  hsn: string | null;
+  qty: string | null;
+  unit_price: string | null;
+  taxable: string;
+  rate: string;
+  cgst: string | null;
+  sgst: string | null;
+  igst: string | null;
+  confidence: "high" | "medium" | "low";
+}
+
+export type Fields = Record<string, ReadValue | LineRead[]> & { lines?: LineRead[] };
+
+export interface RuleResult {
+  rule: string;
+  passed: boolean;
+  detail: string;
+  delta_paise: number | null;
+}
+
 export interface InvoiceDetail {
   id: number;
+  status: string;
+  file_name: string;
+  media_type: string;
+  fields: Fields | null;
   reasons: Reason[];
+  rules: RuleResult[] | null;
+  bill: {
+    supplier_gstin: string | null;
+    financial_year: string | null;
+    invoice_no: string | null;
+    invoice_date: string | null;
+    grand_total_paise: number | null;
+  };
+  duplicate_of: number | null;
+  extraction: {
+    model: string | null;
+    latency_ms: number | null;
+    cost_inr_paise: number | null;
+    cache_hit: boolean | null;
+  } | null;
+  created_at: string;
+}
+
+export interface ExceptionRow {
+  id: number;
+  kind: string;
+  severity: "low" | "medium" | "high";
+  delta_paise: number;
+  exception_key: string;
+  order_ref: string | null;
+  payment_id: string | null;
+  txn_id: string | null;
+  settlement_id: string | null;
+  bank_transaction_id: number | null;
+  bank_ref: string | null;
+  bank_date: string | null;
+  payable_id: number | null;
+  business_date: string | null;
+  detail: string;
+  status: string;
+  assignee: string | null;
+}
+
+export interface ExceptionPage {
+  run_id: number;
+  exceptions: ExceptionRow[];
+  next_after_id: number | null;
+}
+
+export interface ExceptionEvent {
+  id: number;
+  from_status: string;
+  to_status: string;
+  assignee: string | null;
+  note: string | null;
+  created_at: string;
+}
+
+export interface History {
+  exception_key: string;
+  events: ExceptionEvent[];
 }
 
 /** An HTTP failure, with the service's own message when it sent one. */
@@ -86,11 +183,43 @@ export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> 
 
 export const fetchSummary = (signal?: AbortSignal) => getJson<Summary>(`${RECON}/summary`, signal);
 
-export const fetchQueue = (afterId: number, signal?: AbortSignal) =>
+/** A query string from the parameters that are set, in a fixed order (tests match on it). */
+export function query(params: Record<string, string | number | null | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== null && v !== undefined && v !== "") q.set(k, String(v));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+export const PAGE = 25;
+
+/** `status` "" lists every status. */
+export const fetchInvoices = (
+  status: string,
+  afterId: number,
+  signal?: AbortSignal,
+  limit: number = PAGE,
+) =>
   getJson<QueuePage>(
-    `${EXTRACTOR}/invoices?status=needs_review&limit=20&after_id=${afterId}`,
+    `${EXTRACTOR}/invoices${query({ status, limit, after_id: afterId })}`,
     signal,
   );
+
+/** `kind` "" is every kind; `status` is one status or several, comma-separated. */
+export const fetchExceptions = (
+  filter: { kind: string; status: string },
+  afterId: number,
+  signal?: AbortSignal,
+) =>
+  getJson<ExceptionPage>(
+    `${RECON}/exceptions${query({ kind: filter.kind, status: filter.status, limit: PAGE, after_id: afterId })}`,
+    signal,
+  );
+
+export const fetchHistory = (id: number, signal?: AbortSignal) =>
+  getJson<History>(`${RECON}/exceptions/${id}/events`, signal);
 
 export const fetchInvoice = (id: number, signal?: AbortSignal) =>
   getJson<InvoiceDetail>(`${EXTRACTOR}/invoices/${id}`, signal);

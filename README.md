@@ -15,7 +15,7 @@ Small businesses and online sellers get paid through UPI, payment gateways and m
 | `services/recon-engine` | Matches orders, gateway settlements and bank statements; raises exceptions with ₹ impact | Rust, axum, PostgreSQL |
 | `services/invoice-extractor` | Extracts and validates GST invoices; sends approved payables to the recon engine | Python, FastAPI, LLM |
 | `tools/datagen` | Generates realistic synthetic data with injected anomalies and ground truth | Python |
-| `web` | Dashboard: match rate, open exceptions, invoice review queue | React |
+| `web` | Dashboard: overview figures, exceptions with filters and history, the invoice review queue with reasons | React |
 
 ## Documentation
 
@@ -35,7 +35,7 @@ On Windows, run it from Git Bash. In PowerShell, `bash` starts WSL, whose `docke
 
 It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
 
-![Dashboard: auto-match rate, exceptions by kind with the amount at stake, and the invoice review queue](docs/img/dashboard.png)
+![Dashboard overview: money at risk, match rates, and open problems grouped by area with the amount at stake](docs/img/dashboard.png)
 
 ## Quick start
 

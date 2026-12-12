@@ -122,12 +122,68 @@ export function reasonLabel(code: string, field: string | null): string {
   return REASONS[code] ?? code;
 }
 
-/** Field names as a reviewer reads them: `lines[2]` -> "line 3", `invoice_no` -> "invoice no". */
+/** The extracted header fields, in the order an invoice prints them. */
+export const FIELD_NAMES: Record<string, string> = {
+  supplier_name: "Supplier",
+  supplier_gstin: "Supplier GSTIN",
+  buyer_name: "Buyer",
+  buyer_gstin: "Buyer GSTIN",
+  invoice_no: "Invoice number",
+  invoice_date: "Invoice date",
+  place_of_supply: "Place of supply",
+  taxable_total: "Taxable value",
+  cgst_total: "CGST",
+  sgst_total: "SGST",
+  igst_total: "IGST",
+  round_off: "Round off",
+  grand_total: "Grand total",
+};
+
+/** Field names as a reviewer reads them: `lines[2]` -> "Line 3", `invoice_no` -> "Invoice number". */
 export function fieldLabel(field: string): string {
   const line = /^lines\[(\d+)\](?:\.(.+))?$/.exec(field);
   if (line) {
     const n = Number(line[1]) + 1;
-    return line[2] ? `line ${n} ${line[2].replaceAll("_", " ")}` : `line ${n}`;
+    return line[2] ? `Line ${n} ${line[2].replaceAll("_", " ")}` : `Line ${n}`;
   }
-  return field.replaceAll("_", " ");
+  return FIELD_NAMES[field] ?? field.replaceAll("_", " ");
 }
+
+export type Tone = "neutral" | "info" | "good" | "warn" | "bad";
+
+export const EXCEPTION_STATUS: Record<string, { label: string; tone: Tone }> = {
+  open: { label: "Open", tone: "warn" },
+  in_review: { label: "In review", tone: "info" },
+  resolved: { label: "Resolved", tone: "good" },
+  ignored: { label: "Ignored", tone: "neutral" },
+};
+
+export const INVOICE_STATUS: Record<string, { label: string; tone: Tone }> = {
+  needs_review: { label: "Needs review", tone: "warn" },
+  extracted: { label: "Ready to approve", tone: "info" },
+  approved: { label: "Approved", tone: "good" },
+  rejected: { label: "Rejected", tone: "neutral" },
+};
+
+export const SEVERITY: Record<string, { label: string; tone: Tone }> = {
+  high: { label: "High", tone: "bad" },
+  medium: { label: "Medium", tone: "warn" },
+  low: { label: "Low", tone: "neutral" },
+};
+
+/** The GST rule names, for the rule checklist on an invoice. */
+export function ruleLabel(rule: string): string {
+  return RULE_NAMES[rule] ?? rule.replaceAll("_", " ");
+}
+
+/** Each GST rule as a check that passed or failed, for the checklist. */
+const RULE_NAMES: Record<string, string> = {
+  supplier_gstin: "Supplier GSTIN valid",
+  buyer_gstin: "Buyer GSTIN valid",
+  state_code: "State codes known",
+  tax_heads: "Tax heads match the supply",
+  line_sum: "Lines add up to the total",
+  line_tax: "Tax matches each line's rate",
+  grand_total: "Grand total adds up",
+  invoice_no: "Invoice number ≤ 16 characters",
+};
