@@ -28,12 +28,13 @@ Small businesses and online sellers get paid through UPI, payment gateways and m
 One command, on synthetic data, with no API key (the invoice extractor runs in fake mode):
 
 ```sh
-bash scripts/demo.sh        # then open http://localhost:3000
+bash scripts/demo.sh             # then open http://localhost:3000
+bash scripts/demo.sh --no-load   # or load it yourself, in the dashboard
 ```
 
 On Windows, run it from Git Bash. In PowerShell, `bash` starts WSL, whose `docker` may not be connected to Docker Desktop (it failed with `Failed to initialize: protocol not available`); use `& "C:\Program Files\Git\bin\bash.exe" scripts/demo.sh` instead.
 
-It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. The dashboard asks for a sign-in: user `reviewer`, and the password the script prints at the end (or `DASHBOARD_PASSWORD` from `.env`). Signed in, you can approve, correct or reject invoices and work through exceptions; each action is recorded under your name. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
+It generates orders, gateway settlements, bank statements, supplier payables and GST invoices; starts the whole stack; loads everything; approves two invoices; and runs a reconciliation. The dashboard asks for a sign-in: user `reviewer`, and the password the script prints at the end (or `DASHBOARD_PASSWORD` from `.env`). Signed in, you can approve, correct or reject invoices and work through exceptions; each action is recorded under your name. With `--no-load` the script stops after generating the files and starting the stack, and prints which files to import on the Data page, which invoices to upload, and when to run the reconciliation: the whole cycle in the browser, with the same result. About 40 s once the images are built. Details: [Setup and running](docs/DOCUMENTATION.md#10-setup-and-running).
 
 ![Dashboard overview: money at risk, match rates, and open problems grouped by area with the amount at stake](docs/img/dashboard.png)
 

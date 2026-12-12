@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # One-command demo (BUILD_PLAN week 5): synthetic data -> the whole stack -> dashboard.
 #
-#   bash scripts/demo.sh            # first run, or after --reset
-#   bash scripts/demo.sh --reset    # delete the demo's database and start again
+#   bash scripts/demo.sh             # first run, or after --reset
+#   bash scripts/demo.sh --reset     # delete the demo's database and start again
+#   bash scripts/demo.sh --no-load   # stop after step 3's payables: import the statements,
+#                                    # upload the invoices and reconcile in the dashboard
 #
 # The demo is its own compose project, `ledgerloop-demo`, with its own database volume, so
 # it never touches a development database and --reset deletes only demo data. It uses the
@@ -12,7 +14,8 @@
 #    GST invoices (tools/datagen, fixed seeds) into data/demo/;
 # 2. starts db, api, 2 workers, the invoice extractor in FAKE mode (it answers from the
 #    generator's answer key: no LLM call, no API key, no cost) and the dashboard;
-# 3. imports the files and posts the payables to recon-engine;
+# 3. imports the files and posts the payables to recon-engine (with --no-load, only the
+#    payables: they come from the books as JSON, not as a file the dashboard takes);
 # 4. uploads the invoices to the extractor and approves two clean ones, which its outbox
 #    delivers to recon-engine as payables;
 # 5. queues a reconciliation and waits for it;
@@ -74,12 +77,29 @@ psql_scalar() {
   docker compose exec -T db psql -U ledgerloop -d ledgerloop -tAc "$1"
 }
 
-if [ "${1:-}" = "--reset" ]; then
+sign_in_note() {
+  if [ -n "$password_made_up" ]; then
+    echo "Sign in as $DASHBOARD_USER, password $DASHBOARD_PASSWORD (made up for this run;"
+    echo "  set DASHBOARD_PASSWORD in .env to keep one)"
+  else
+    echo "Sign in as $DASHBOARD_USER, with DASHBOARD_PASSWORD"
+  fi
+}
+
+reset= no_load=
+for arg in "$@"; do
+  case "$arg" in
+    --reset) reset=1 ;;
+    --no-load) no_load=1 ;;
+    *)
+      echo "usage: bash scripts/demo.sh [--reset] [--no-load]" >&2
+      exit 2
+      ;;
+  esac
+done
+if [ -n "$reset" ]; then
   step "resetting: deleting the $COMPOSE_PROJECT_NAME containers and database"
   docker compose down -v --remove-orphans
-elif [ -n "${1:-}" ]; then
-  echo "usage: bash scripts/demo.sh [--reset]" >&2
-  exit 2
 fi
 
 for port in 3000 5432 8080 8090; do
@@ -109,12 +129,14 @@ if [ "$already" != 0 ]; then
   exit 1
 fi
 
-step "importing orders, settlements and two bank statements"
-curl -fsS -F kind=orders -F "file=@$OUT/recon/orders.csv" "$RECON/imports" >/dev/null
-curl -fsS -F kind=settlements -F "file=@$OUT/recon/settlements.csv" "$RECON/imports" >/dev/null
-curl -fsS -F kind=bank -F account_ref=ACC-0001 -F "file=@$OUT/recon/bank.csv" "$RECON/imports" >/dev/null
-curl -fsS -F kind=bank -F account_ref=ACC-PAY-01 -F "file=@$OUT/payments/bank_payments.csv" \
-  "$RECON/imports" >/dev/null
+if [ -z "$no_load" ]; then
+  step "importing orders, settlements and two bank statements"
+  curl -fsS -F kind=orders -F "file=@$OUT/recon/orders.csv" "$RECON/imports" >/dev/null
+  curl -fsS -F kind=settlements -F "file=@$OUT/recon/settlements.csv" "$RECON/imports" >/dev/null
+  curl -fsS -F kind=bank -F account_ref=ACC-0001 -F "file=@$OUT/recon/bank.csv" "$RECON/imports" >/dev/null
+  curl -fsS -F kind=bank -F account_ref=ACC-PAY-01 -F "file=@$OUT/payments/bank_payments.csv" \
+    "$RECON/imports" >/dev/null
+fi
 
 step "posting supplier payables"
 posted=0
@@ -124,6 +146,23 @@ while IFS= read -r line; do
   posted=$((posted + 1))
 done <"$OUT/payments/payables.jsonl"
 echo "   $posted payables"
+
+if [ -n "$no_load" ]; then
+  echo "   ($((SECONDS - step_start)) s)"
+  echo
+  echo "Ready to load in the dashboard: $WEB"
+  sign_in_note
+  echo "  1. Data > Import a file, one at a time:"
+  echo "       Orders          $OUT/recon/orders.csv"
+  echo "       Settlements     $OUT/recon/settlements.csv"
+  echo "       Bank statement  $OUT/recon/bank.csv               account ACC-0001"
+  echo "       Bank statement  $OUT/payments/bank_payments.csv   account ACC-PAY-01"
+  echo "  2. Invoices > Upload invoices: every file in $OUT/invoices/ (PDF and JPEG)"
+  echo "  3. Approve an invoice or two that is ready to approve"
+  echo "  4. Data > Run reconciliation, then open the Overview"
+  echo "Total: $SECONDS s. Stop it with: docker compose -p $COMPOSE_PROJECT_NAME down (add -v to delete its data)"
+  exit 0
+fi
 
 step "uploading invoices to the extractor"
 for f in "$OUT"/invoices/*.pdf "$OUT"/invoices/*.jpg; do
@@ -181,10 +220,5 @@ print(f"  open exceptions: {s['at_risk']['count']}, Rs {rupees:,}.{paise:02d} at
 PY
 echo
 echo "Dashboard: $WEB"
-if [ -n "$password_made_up" ]; then
-  echo "Sign in as $DASHBOARD_USER, password $DASHBOARD_PASSWORD (made up for this run;"
-  echo "  set DASHBOARD_PASSWORD in .env to keep one)"
-else
-  echo "Sign in as $DASHBOARD_USER, with DASHBOARD_PASSWORD"
-fi
+sign_in_note
 echo "Total: $SECONDS s. Stop it with: docker compose -p $COMPOSE_PROJECT_NAME down (add -v to delete its data)"

@@ -1220,8 +1220,9 @@ recon-engine loads a `.env` file if present (via `dotenvy`); variables already s
 **Demo: one command** (needs Docker, uv and curl; no API key):
 
 ```sh
-bash scripts/demo.sh            # first time
-bash scripts/demo.sh --reset    # delete the demo's database and start again
+bash scripts/demo.sh             # first time
+bash scripts/demo.sh --reset     # delete the demo's database and start again
+bash scripts/demo.sh --no-load   # steps 1, 2 and the payables only: load the rest in the dashboard
 ```
 
 On Windows, run it from Git Bash. In PowerShell, `bash` starts WSL, whose `docker` may not be connected to Docker Desktop (it failed with `Failed to initialize: protocol not available`); use `& "C:\Program Files\Git\bin\bash.exe" scripts/demo.sh` instead.
@@ -1236,6 +1237,8 @@ Then open **http://localhost:3000** and sign in. The username is `DASHBOARD_USER
 4. uploads the 30 invoices and approves two clean ones, then waits until the extractor's outbox has delivered them to recon-engine;
 5. queues a reconciliation and waits for the worker;
 6. prints the totals from `GET /summary`.
+
+**`--no-load`** (can be combined with `--reset`) stops after step 3's payables, which reach recon-engine as JSON from the books rather than as a file the dashboard takes, and prints the rest as steps to take in the dashboard: import the four statement files on the Data page (with their bank accounts), upload the 30 invoices on the Invoices page, approve one or two that are ready, and run the reconciliation (§7.11). Checked on 2026-12-12 by sending the dashboard's requests through nginx (curl, signed in): the four imports, the 30 uploads, two approvals and a reconciliation give the same figures as the scripted demo (orders 4,976 / 5,000, batches 35 / 35, payables 93 / 122, 109 open exceptions, ₹44,52,367.24).
 
 It runs as its own compose project, `ledgerloop-demo`, with its own database volume. It never touches a development database, and `--reset` deletes only demo data. It uses the same ports, so it refuses to start while another compose project holds 3000, 5432, 8080 or 8090, and it refuses a demo database that already holds data.
 
