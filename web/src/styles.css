@@ -213,3 +213,25 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { border-color
 .fields tr.flagged th, .fields tr.flagged td { background: var(--warn-soft); }
 .fields label { font-size: inherit; color: inherit; font-weight: inherit; }
 .callout-good { background: var(--good-soft); color: var(--good); }
+.callout-info { background: var(--info-soft); color: var(--info); }
+.callout-warn { background: var(--warn-soft); color: var(--warn); }
+button.link { border: none; background: none; padding: 0; color: var(--accent); font-weight: 550; }
+button.link:hover { text-decoration: underline; }
+
+/* Data page and uploads */
+.grid-even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 900px) { .grid-even { grid-template-columns: minmax(0, 1fr); } }
+/* The file input stays in the page for the keyboard and screen readers; the label is the
+   visible target, and the whole box takes a dropped file. */
+.drop { position: relative; border: 1.5px dashed var(--line); border-radius: var(--radius); background: var(--surface-2); text-align: center; margin: 4px 0; }
+.drop label { display: block; padding: 22px 16px; cursor: pointer; color: var(--muted); font-size: 0.9rem; font-weight: 400; }
+.drop label strong { color: var(--accent); }
+.drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.drop:hover, .drop-over { border-color: var(--accent); background: var(--accent-soft); }
+.drop:focus-within { box-shadow: var(--focus); border-color: var(--accent); }
+.result { margin-top: 12px; }
+.job { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.uploads { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; }
+.upload { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 0.9rem; }
+.upload-name { flex: 1 1 200px; word-break: break-all; }
+.upload-error { color: var(--bad); font-size: 0.85rem; }

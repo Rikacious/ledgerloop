@@ -161,7 +161,27 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(url: string, init: RequestInit): Promise<T> {
+/** The service's own message from a failed response, when it sent one, as an ApiError. */
+async function errorFrom(res: Response): Promise<ApiError> {
+  let message = `${res.status} ${res.statusText}`;
+  let body: unknown;
+  try {
+    body = await res.json();
+    // recon-engine sends {error}; FastAPI sends {detail}.
+    const b = body as { error?: unknown; detail?: unknown } | null;
+    const detail = (b?.error ?? b?.detail) as string | { message?: unknown } | undefined;
+    if (typeof detail === "string") message = detail;
+    else if (typeof detail?.message === "string") message = detail.message;
+    // FastAPI's 422: a list of {msg} per invalid field.
+    else if (Array.isArray(detail) && typeof detail[0]?.msg === "string") message = detail[0].msg;
+  } catch {
+    // A proxy error page (502 when a service is down, 413 from nginx) isn't JSON; keep the
+    // status line.
+  }
+  return new ApiError(res.status, message, body);
+}
+
+async function send(url: string, init: RequestInit): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(url, init);
@@ -169,24 +189,12 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new ApiError(0, "service unreachable");
   }
-  if (!res.ok) {
-    let message = `${res.status} ${res.statusText}`;
-    let body: unknown;
-    try {
-      body = await res.json();
-      // recon-engine sends {error}; FastAPI sends {detail}.
-      const b = body as { error?: unknown; detail?: unknown } | null;
-      const detail = (b?.error ?? b?.detail) as string | { message?: unknown } | undefined;
-      if (typeof detail === "string") message = detail;
-      else if (typeof detail?.message === "string") message = detail.message;
-      // FastAPI's 422: a list of {msg} per invalid field.
-      else if (Array.isArray(detail) && typeof detail[0]?.msg === "string") message = detail[0].msg;
-    } catch {
-      // A proxy error page (502 when a service is down) isn't JSON; keep the status line.
-    }
-    throw new ApiError(res.status, message, body);
-  }
-  return (await res.json()) as T;
+  if (!res.ok) throw await errorFrom(res);
+  return res;
+}
+
+async function request<T>(url: string, init: RequestInit): Promise<T> {
+  return (await (await send(url, init)).json()) as T;
 }
 
 export const getJson = <T>(url: string, signal?: AbortSignal) =>
@@ -198,6 +206,13 @@ const sendJson = <T>(method: "POST" | "PATCH", url: string, body: unknown) =>
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+
+/**
+ * A multipart upload. No Content-Type header: the browser writes it with the boundary that
+ * separates the parts, which a hand-written header would leave out.
+ */
+const sendForm = <T>(url: string, form: FormData) =>
+  request<T>(url, { method: "POST", headers: { Accept: "application/json" }, body: form });
 
 /** Who the proxy signed in: nginx answers /api/me in the container, Vite in development. */
 export const fetchMe = (signal?: AbortSignal) => getJson<{ user: string }>("/api/me", signal);
@@ -263,3 +278,110 @@ export const fetchHistory = (id: number, signal?: AbortSignal) =>
 
 export const fetchInvoice = (id: number, signal?: AbortSignal) =>
   getJson<InvoiceDetail>(`${EXTRACTOR}/invoices/${id}`, signal);
+
+export type ImportKind = "orders" | "settlements" | "bank";
+
+export interface ImportRecord {
+  id: number;
+  kind: ImportKind;
+  file_name: string;
+  account_ref: string | null;
+  rows_total: number;
+  rows_inserted: number;
+  rows_duplicate: number;
+  rows_rejected: number;
+  elapsed_ms: number | null;
+  created_at: string;
+}
+
+export interface ImportSummary extends ImportRecord {
+  /** These exact bytes were imported before: nothing new was stored. */
+  duplicate_file: boolean;
+  errors: { line_no: number; raw_line: string; reason: string }[];
+  /** `errors` holds fewer rows than `rows_rejected`. */
+  errors_truncated: boolean;
+}
+
+export interface Page<T> {
+  items: T[];
+  next_before_id: number | null;
+}
+
+export interface RunBrief {
+  id: number;
+  job_id: number | null;
+  status: "running" | "succeeded" | "failed";
+  as_of: string;
+  started_at: string;
+  finished_at: string | null;
+  elapsed_ms: number | null;
+  error: string | null;
+  orders_matched: number;
+  orders_unmatched: number;
+  batches_matched: number;
+  batches_unmatched: number;
+  payables_matched: number;
+  payables_unmatched: number;
+  exceptions_total: number;
+}
+
+export interface Job {
+  id: number;
+  status: "queued" | "running" | "succeeded" | "failed";
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  result: { run_id?: number } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** `account` is the bank account the statement belongs to; only bank statements have one. */
+export function importFile(kind: ImportKind, file: File, account?: string) {
+  const form = new FormData();
+  form.append("kind", kind);
+  if (kind === "bank" && account) form.append("account_ref", account);
+  form.append("file", file);
+  return sendForm<ImportSummary>(`${RECON}/imports`, form);
+}
+
+/** Newest first; `beforeId` 0 is the first page. */
+export const fetchImports = (beforeId: number, signal?: AbortSignal) =>
+  getJson<Page<ImportRecord>>(
+    `${RECON}/imports${query({ limit: 10, before_id: beforeId || null })}`,
+    signal,
+  );
+
+export const fetchRuns = (beforeId: number, signal?: AbortSignal) =>
+  getJson<Page<RunBrief>>(
+    `${RECON}/recon-runs${query({ limit: 10, before_id: beforeId || null })}`,
+    signal,
+  );
+
+/** Queues a reconciliation; `asOf` (YYYY-MM-DD) defaults on the server to the latest bank date. */
+export const startReconciliation = (asOf?: string) =>
+  sendJson<{ job_id: number; status: string }>(
+    "POST",
+    `${RECON}/reconciliations`,
+    asOf ? { as_of: asOf } : {},
+  );
+
+export const fetchJob = (id: number, signal?: AbortSignal) =>
+  getJson<Job>(`${RECON}/jobs/${id}`, signal);
+
+/**
+ * Uploads one invoice file; the extractor reads it before answering. The same file again
+ * answers 200 with the invoice already stored, so `created` tells the two apart.
+ */
+export async function uploadInvoice(
+  file: File,
+): Promise<{ invoice: InvoiceDetail; created: boolean }> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await send(`${EXTRACTOR}/invoices`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: form,
+  });
+  return { invoice: (await res.json()) as InvoiceDetail, created: res.status === 201 };
+}

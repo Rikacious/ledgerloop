@@ -187,9 +187,9 @@ export function Overview() {
           <ReviewStat />
         </div>
         {noRun ? (
-          <Empty title="No reconciliation run yet">
-            Import orders, settlements and bank statements, then start a run, or run{" "}
-            <code>bash scripts/demo.sh</code>.
+          <Empty title="No reconciliation yet">
+            Import the period's orders, settlements and bank statements, then run one:{" "}
+            <Link to="/data">go to Data</Link>.
           </Empty>
         ) : (
           <Problem error={load.error} service="recon-engine" />

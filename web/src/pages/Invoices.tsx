@@ -7,6 +7,7 @@ import {
   fetchInvoice,
   fetchInvoices,
   rejectInvoice,
+  uploadInvoice,
   type InvoiceDetail,
   type QueueItem,
   type Reason,
@@ -15,6 +16,7 @@ import {
 import { Drawer } from "../components/Drawer";
 import { Problem } from "../components/Problem";
 import { Badge, Card, Empty, Pager, Skeleton } from "../components/ui";
+import { FileDrop } from "../components/FileDrop";
 import { formatDate, formatDateTime } from "../format";
 import {
   FIELD_NAMES,
@@ -463,6 +465,116 @@ function Detail({
   );
 }
 
+/** The list row for an invoice just uploaded, so its panel can open from the upload panel. */
+function itemOf(d: InvoiceDetail): QueueItem {
+  const name = d.fields?.supplier_name;
+  return {
+    id: d.id,
+    status: d.status,
+    file_name: d.file_name,
+    supplier_gstin: d.bill.supplier_gstin,
+    supplier_name: name && !Array.isArray(name) ? name.value : null,
+    invoice_no_norm: d.bill.invoice_no,
+    invoice_date: d.bill.invoice_date,
+    grand_total_paise: d.bill.grand_total_paise,
+    duplicate_of: d.duplicate_of,
+    reasons: d.reasons.map(({ code, field }) => ({ code, field })),
+    reason_count: d.reasons.length,
+  };
+}
+
+type Upload =
+  | { name: string; state: "waiting" | "uploading" }
+  | { name: string; state: "done"; invoice: InvoiceDetail; created: boolean }
+  | { name: string; state: "failed"; error: string };
+
+/** What went wrong with one file, in words a reviewer can act on. */
+function uploadError(e: unknown): string {
+  if (!(e instanceof ApiError)) return String(e);
+  if (e.status === 0) return "The extractor is not reachable";
+  if (e.status === 413) return "Larger than the 10 MB limit";
+  if (e.status === 415) return "Not a PDF, JPEG or PNG file";
+  if (e.status === 503) return `The model is busy; try this file again later (${e.message})`;
+  if (e.status === 502) return `The model call failed: ${e.message}`;
+  return e.message;
+}
+
+/**
+ * Uploads the chosen files one at a time: the extractor reads each with the LLM before it
+ * answers, so one at a time keeps a free-tier model under its rate limit and makes each
+ * file's outcome clear.
+ */
+function UploadDrawer({
+  onClose,
+  onOpen,
+  onUploaded,
+}: {
+  onClose: () => void;
+  onOpen: (item: QueueItem) => void;
+  onUploaded: () => void;
+}) {
+  const [uploads, setUploads] = useState<Upload[]>([]);
+  const busy = uploads.some((u) => u.state === "waiting" || u.state === "uploading");
+
+  const start = async (files: File[]) => {
+    const offset = uploads.length;
+    setUploads((u) => [...u, ...files.map((f) => ({ name: f.name, state: "waiting" as const }))]);
+    const set = (i: number, u: Upload) =>
+      setUploads((all) => all.map((old, j) => (j === offset + i ? u : old)));
+    for (const [i, file] of files.entries()) {
+      set(i, { name: file.name, state: "uploading" });
+      try {
+        const { invoice, created } = await uploadInvoice(file);
+        set(i, { name: file.name, state: "done", invoice, created });
+        onUploaded();
+      } catch (e) {
+        set(i, { name: file.name, state: "failed", error: uploadError(e) });
+      }
+    }
+  };
+
+  return (
+    <Drawer title="Upload invoices" subtitle="Supplier GST invoices: PDF, JPEG or PNG, up to 10 MB each" onClose={onClose}>
+      <FileDrop
+        id="invoice-files"
+        accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+        multiple
+        onFiles={(files) => void start(files)}
+      >
+        <strong>Choose invoice files</strong> or drop them here
+      </FileDrop>
+      <p className="muted small">
+        Each file is read by the model and checked against the GST rules before the next one
+        starts.{busy && " Files already sent finish even if you close this panel."}
+      </p>
+      {uploads.length > 0 && (
+        <ul className="uploads" aria-live="polite">
+          {uploads.map((u, i) => (
+            <li key={i} className="upload">
+              <span className="upload-name">{u.name}</span>
+              {u.state === "waiting" && <span className="muted small">waiting</span>}
+              {u.state === "uploading" && <Badge tone="info">reading…</Badge>}
+              {u.state === "failed" && <span className="upload-error">{u.error}</span>}
+              {u.state === "done" && (
+                <>
+                  {u.created ? (
+                    <StatusBadge status={u.invoice.status} />
+                  ) : (
+                    <Badge tone="neutral">already uploaded</Badge>
+                  )}
+                  <button className="link" onClick={() => onOpen(itemOf(u.invoice))}>
+                    Open #{u.invoice.id}
+                  </button>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Drawer>
+  );
+}
+
 function List({ status }: { status: string }) {
   const [cursors, setCursors] = useState<number[]>([0]);
   const after = cursors[cursors.length - 1];
@@ -471,12 +583,29 @@ function List({ status }: { status: string }) {
     `invoices:${status}:${after}`,
   );
   const [open, setOpen] = useState<QueueItem | null>(null);
-  // Changed while its panel was open: the list reloads when the panel closes.
+  const [uploading, setUploading] = useState(false);
+  // Changed while a panel was open: the list reloads when the panel closes.
   const [changed, setChanged] = useState(false);
   const tab = TABS.find((t) => t.value === status);
+  const closed = () => {
+    if (changed) {
+      setChanged(false);
+      reload();
+    }
+  };
 
   return (
-    <Card title={tab?.label ?? "Invoices"} actions={<button onClick={reload}>Refresh</button>}>
+    <Card
+      title={tab?.label ?? "Invoices"}
+      actions={
+        <>
+          <button onClick={reload}>Refresh</button>
+          <button className="primary" onClick={() => setUploading(true)}>
+            Upload invoices
+          </button>
+        </>
+      }
+    >
       {load.state === "loading" && <Skeleton rows={8} />}
       {load.state === "error" && <Problem error={load.error} service="invoice-extractor" />}
       {load.state === "ok" &&
@@ -540,10 +669,20 @@ function List({ status }: { status: string }) {
           onChanged={() => setChanged(true)}
           onClose={() => {
             setOpen(null);
-            if (changed) {
-              setChanged(false);
-              reload();
-            }
+            closed();
+          }}
+        />
+      )}
+      {uploading && (
+        <UploadDrawer
+          onUploaded={() => setChanged(true)}
+          onOpen={(item) => {
+            setUploading(false);
+            setOpen(item);
+          }}
+          onClose={() => {
+            setUploading(false);
+            closed();
           }}
         />
       )}

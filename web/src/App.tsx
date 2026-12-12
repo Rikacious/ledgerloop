@@ -1,6 +1,7 @@
 import { Link, NavLink, Outlet, Route, Routes } from "react-router";
 import { fetchMe } from "./api";
 import { Empty } from "./components/ui";
+import { Data } from "./pages/Data";
 import { Exceptions } from "./pages/Exceptions";
 import { Invoices } from "./pages/Invoices";
 import { Overview } from "./pages/Overview";
@@ -36,6 +37,7 @@ function Layout() {
             </NavLink>
             <NavLink to="/exceptions">Exceptions</NavLink>
             <NavLink to="/invoices">Invoices</NavLink>
+            <NavLink to="/data">Data</NavLink>
           </nav>
           <span className="env-tag" title="Every figure comes from synthetic data">
             Demo data
@@ -57,6 +59,7 @@ export function App() {
         <Route index element={<Overview />} />
         <Route path="exceptions" element={<Exceptions />} />
         <Route path="invoices" element={<Invoices />} />
+        <Route path="data" element={<Data />} />
         <Route
           path="*"
           element={

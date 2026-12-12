@@ -61,7 +61,8 @@ describe("overview", () => {
     });
     at("/");
 
-    expect(await screen.findByText("No reconciliation run yet")).toBeInTheDocument();
+    expect(await screen.findByText("No reconciliation yet")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "go to Data" })).toHaveAttribute("href", "/data");
   });
 });
 

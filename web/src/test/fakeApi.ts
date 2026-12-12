@@ -11,10 +11,21 @@ export interface SentRequest {
   body: unknown;
 }
 
+/** A JSON body parsed; a multipart form as {field: value}, with a file as its name. */
+function parseBody(body: BodyInit | null | undefined): unknown {
+  if (!body) return undefined;
+  if (body instanceof FormData) {
+    return Object.fromEntries(
+      [...body.entries()].map(([k, v]) => [k, typeof v === "string" ? v : `file:${v.name}`]),
+    );
+  }
+  return JSON.parse(String(body));
+}
+
 /**
  * Routes are keyed by URL for a GET and by "METHOD URL" otherwise. A route may be a function
  * of the request, for an answer that changes after a write. Returns the URLs requested, in
- * order, with every request (method, URL, parsed JSON body) on `.sent`.
+ * order, with every request (method, URL, parsed body) on `.sent`.
  */
 export function stubApi(routes: Record<string, Route | ((req: SentRequest) => Route)>) {
   const sent: SentRequest[] = [];
@@ -23,7 +34,7 @@ export function stubApi(routes: Record<string, Route | ((req: SentRequest) => Ro
     async (input, init) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      const req = { method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined };
+      const req = { method, url, body: parseBody(init?.body) };
       calls.push(url);
       sent.push(req);
       const found = routes[method === "GET" ? url : `${method} ${url}`];
@@ -186,3 +197,6 @@ export const REVIEW_COUNT_URL =
   "/api/extractor/invoices?status=needs_review&limit=200&after_id=0";
 export const QUEUE_URL = "/api/extractor/invoices?status=needs_review&limit=25&after_id=0";
 export const AT_RISK_URL = "/api/recon/exceptions?status=open%2Cin_review&limit=25&after_id=0";
+
+export const IMPORTS_URL = "/api/recon/imports?limit=10";
+export const RUNS_URL = "/api/recon/recon-runs?limit=10";
