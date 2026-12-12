@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { fetchInvoice, fetchQueue, type QueueItem } from "../api";
+import { formatDate } from "../format";
+import { fieldLabel, reasonLabel } from "../labels";
 import { formatPaise } from "../money";
 import { useLoad } from "../useLoad";
 import { Problem } from "./Problem";
@@ -12,8 +14,9 @@ function Reasons({ id }: { id: number }) {
     <ul className="reasons">
       {load.data.reasons.map((r, i) => (
         <li key={i}>
-          <code>{r.code}</code>
-          {r.field && <span className="muted"> · {r.field}</span>}: {r.detail}
+          <strong>{reasonLabel(r.code, r.field)}</strong>
+          {r.field && r.code !== "rule_failed" && <span className="muted"> · {fieldLabel(r.field)}</span>}
+          {r.detail && <>: {r.detail}</>}
         </li>
       ))}
     </ul>
@@ -28,7 +31,7 @@ function Row({ item }: { item: QueueItem }) {
         <td className="num">{item.id}</td>
         <td>{item.supplier_gstin ?? <span className="muted">unread</span>}</td>
         <td>{item.invoice_no_norm ?? "–"}</td>
-        <td>{item.invoice_date ?? "–"}</td>
+        <td>{item.invoice_date ? formatDate(item.invoice_date) : "–"}</td>
         <td className="num">
           {item.grand_total_paise === null ? "–" : formatPaise(item.grand_total_paise)}
         </td>

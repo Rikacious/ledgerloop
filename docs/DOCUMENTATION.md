@@ -959,9 +959,16 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 
 **Money** is formatted from integer paise with integer arithmetic only (`web/src/money.ts`): Indian grouping (₹1,23,456.78), and rates rounded half up to 0.01% from the integer pair. JSON numbers are exact up to 2^53 − 1 paise (about ₹90 lakh crore); `formatPaise` throws above that rather than show a wrong figure. Bar widths are the only float, and only for display.
 
+**Words and dates** (`web/src/labels.ts`, `web/src/format.ts`). The APIs keep their snake_case codes, which are keys in the database, the eval and these docs; only the dashboard translates them:
+- each exception kind gets a name and a one-line description of what happened and what its ₹ means (`duplicate_payment` → "Bill paid twice"), shown as a tooltip, and an area (sales and settlements, or supplier payments). A test checks the table names exactly the 13 kinds in `ExceptionKind::ALL`;
+- a review reason gets a name: a failed GST rule by the rule (`rule_failed` + `tax_heads` → "Wrong tax heads (CGST + SGST vs IGST)"), anything else by its code. Problems with the bill (a failed rule, a duplicate) and doubts about the reading (low confidence, value not found) get different tones;
+- an unknown code is shown as it is, so a kind added to a service appears before the table learns its name;
+- calendar dates ("2026-11-11") are shown as "11 Nov 2026", parsed as text rather than with `new Date`, which would read them as UTC midnight; instants are shown in IST ("12 Dec 2026, 10:54 IST") whatever the browser's time zone.
+
 **Checks:** `npm run lint` (`tsc --noEmit`, strict, then **oxlint** with the React hooks, accessibility, TypeScript and vitest rules, warnings as errors; `.oxlintrc.json`, decision 40), `npm test`, `npm run build`. CI job `web` runs all three. `npm test` is vitest in jsdom:
 - 13 tests on `money.ts`: grouping, zero, sign, the largest safe integer, refusing non-integers, rate rounding, nothing eligible;
-- 5 component tests (`App.test.tsx`, Testing Library) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the panels render a run; the status filter changes the total; the review queue still works when recon-engine is down; the empty state when there is no run; opening a row loads its reasons.
+- 22 tests on `labels.ts` and `format.ts`;
+- 6 component tests (`App.test.tsx`, Testing Library) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the panels render a run; plain-English names and dates; the status filter changes the total; the review queue still works when recon-engine is down; the empty state when there is no run; opening a row loads its reasons.
 
 **Loading data** (`useLoad.ts`). A hook takes a fetch function and a **key** naming what it loads (`summary`, `queue:0`, `invoice:21`). The effect depends only on that key and a reload counter, so the linter can check the dependency list; the fetch function goes through `useEffectEvent`, so it can close over anything without re-running the effect. "Loading" is derived during render from whether the last settled request matches the current key, so the hook never sets state synchronously inside its effect. A request that a newer one overtakes is aborted.
 
@@ -1351,7 +1358,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Week 5:**
   - payable matching: 13 unit tests in `recon/payable_match.rs`, `tests/payable_matching.rs` against the `datagen-payments` answer key, and `payables-eval` (§12.4);
   - `tests/summary.rs`: `/summary` agrees with the run and the daily report, and follows workflow changes;
-  - the dashboard: 18 vitest tests, 13 on money formatting and 5 component tests of the panels against a fake API (§7.11);
+  - the dashboard: 41 vitest tests: 13 on money formatting, 22 on labels and dates, 6 component tests of the panels against a fake API (§7.11);
   - `invoice-eval`: 8 offline tests of its scoring and budget guard (§12.5).
 - **Counts (2026-12-09):** 130 Rust tests, 300 Python tests, 13 web tests.
 - **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), four jobs (the first two below, plus *eval* (above) and *web*: `tsc`, oxlint, vitest, `vite build`):

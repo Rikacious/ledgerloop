@@ -16,6 +16,21 @@ describe("App", () => {
     expect(screen.getByText("dup #16")).toBeInTheDocument();
   });
 
+  it("uses plain-English names and dates", async () => {
+    stubApi({ [SUMMARY_URL]: { body: SUMMARY }, [QUEUE_URL]: { body: QUEUE } });
+    render(<App />);
+
+    expect(await screen.findByText("Bill paid twice")).toHaveAttribute(
+      "title",
+      expect.stringContaining("second bank payment"),
+    );
+    expect(screen.getByText("Fee overcharge")).toBeInTheDocument();
+    expect(screen.queryByText("duplicate_payment")).not.toBeInTheDocument();
+    expect(screen.getByText("29 Dec 2026")).toBeInTheDocument();
+    expect(screen.getByText(/finished 12 Dec 2026, 10:54 IST/)).toBeInTheDocument();
+    expect(await screen.findByText("11 Nov 2026")).toBeInTheDocument();
+  });
+
   it("totals only open and in-review exceptions until 'all statuses' is chosen", async () => {
     stubApi({ [SUMMARY_URL]: { body: SUMMARY }, [QUEUE_URL]: { body: QUEUE } });
     render(<App />);
@@ -54,7 +69,7 @@ describe("App", () => {
         body: {
           id: 21,
           reasons: [
-            { code: "duplicate_bill", field: "invoice_no", detail: "same bill as invoice 16" },
+            { code: "duplicate_invoice", field: "invoice_no", detail: "same bill as invoice 16" },
           ],
         },
       },
@@ -62,7 +77,8 @@ describe("App", () => {
     render(<App />);
 
     await userEvent.click(await screen.findByText("SG-2627-00022"));
-    expect(await screen.findByText(/same bill as invoice 16/)).toBeInTheDocument();
+    expect(await screen.findByText("Duplicate of an earlier bill")).toBeInTheDocument();
+    expect(screen.getByText(/same bill as invoice 16/)).toBeInTheDocument();
     expect(calls).toContain("/api/extractor/invoices/21");
   });
 });

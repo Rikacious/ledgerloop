@@ -1,5 +1,7 @@
 import { useState } from "react";
 import type { KindTotal, Summary } from "../api";
+import { formatCount } from "../format";
+import { kindInfo } from "../labels";
 import { formatPaise } from "../money";
 
 type Scope = "at_risk" | "all";
@@ -53,10 +55,8 @@ export function Exceptions({ summary }: { summary: Summary }) {
           <tbody>
             {rows.map(([kind, t]) => (
               <tr key={kind}>
-                <td>
-                  <code>{kind}</code>
-                </td>
-                <td className="num">{t.count.toLocaleString("en-IN")}</td>
+                <td title={kindInfo(kind).description}>{kindInfo(kind).label}</td>
+                <td className="num">{formatCount(t.count)}</td>
                 <td className="num">{formatPaise(t.delta_paise)}</td>
               </tr>
             ))}
@@ -64,7 +64,7 @@ export function Exceptions({ summary }: { summary: Summary }) {
           <tfoot>
             <tr>
               <th>Total</th>
-              <td className="num">{total.count.toLocaleString("en-IN")}</td>
+              <td className="num">{formatCount(total.count)}</td>
               <td className="num">{formatPaise(total.delta_paise)}</td>
             </tr>
           </tfoot>

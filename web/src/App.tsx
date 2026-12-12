@@ -1,4 +1,5 @@
 import { ApiError, fetchSummary } from "./api";
+import { formatCount, formatDate, formatDateTime } from "./format";
 import { formatPaise } from "./money";
 import { Exceptions } from "./panels/Exceptions";
 import { MatchRate } from "./panels/MatchRate";
@@ -24,10 +25,10 @@ function Recon() {
   return (
     <>
       <div className="run-line">
-        Run <strong>#{s.run.id}</strong> · data up to <strong>{s.run.as_of}</strong>
-        {s.run.finished_at && <> · finished {new Date(s.run.finished_at).toLocaleString("en-IN")}</>}
+        Run <strong>#{s.run.id}</strong> · data up to <strong>{formatDate(s.run.as_of)}</strong>
+        {s.run.finished_at && <> · finished {formatDateTime(s.run.finished_at)}</>}
         <span className="at-risk">
-          {formatPaise(s.at_risk.delta_paise)} at risk in {s.at_risk.count.toLocaleString("en-IN")}{" "}
+          {formatPaise(s.at_risk.delta_paise)} at risk in {formatCount(s.at_risk.count)}{" "}
           open exceptions
         </span>
         <button onClick={reload}>Refresh</button>
