@@ -171,6 +171,13 @@ async def fetch_invoice(conn, invoice_id: int) -> dict | None:
             (invoice_id,),
         )
         row["reasons"] = await cur.fetchall()
+        # The history, oldest first: who uploaded, corrected, approved or rejected it.
+        await cur.execute(
+            "SELECT event, actor, detail, at FROM extractor.invoice_events"
+            " WHERE invoice_id = %s ORDER BY id",
+            (invoice_id,),
+        )
+        row["events"] = await cur.fetchall()
     return row
 
 

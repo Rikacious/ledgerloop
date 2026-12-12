@@ -987,11 +987,11 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | recon | GET | `/health` | Liveness plus database reachability | none | `200` or `503`, JSON (below) |
 | extractor | GET | `/health` | Database reachability | none | `200` `{"status":"ok","database":"ok"}` or `503` |
 | extractor | POST | `/invoices` | Upload an invoice; extracts it inline with the LLM, validates, decides review | multipart `file` (PDF/JPEG/PNG by content, ≤ `MAX_INVOICE_MB`) | `201` invoice; `200` same file again (no new call); `413`, `415`; `503` + `Retry-After` LLM unavailable; `502` LLM misconfigured |
-| extractor | GET | `/invoices/{id}` | One invoice: fields, reasons, rule results, bill key, LLM usage and cost | none | `200`, `404` |
+| extractor | GET | `/invoices/{id}` | One invoice: fields, reasons, rule results, bill key, LLM usage and cost, and its `events` (`event`, `actor`, `detail`, `at`), oldest first | none | `200`, `404` |
 | extractor | GET | `/invoices` | List / review queue. Each item: id, status, file name, supplier GSTIN and name, invoice number, date, total, `duplicate_of`, and `reasons` as `{code, field}` pairs, problems with the bill (a failed rule, a duplicate) first, plus `reason_count`. Details are on `GET /invoices/{id}` | `?status=`, `?after_id=`, `?limit=` (default 50, max 200) | `200` `{items, next_after_id}`, `422` bad status |
-| extractor | PATCH | `/invoices/{id}` | Reviewer corrects or confirms fields; re-validated | JSON `{reviewer, fields: {name: value}, lines?}` | `200` invoice; `409` approved/rejected; `422` unknown field |
-| extractor | POST | `/invoices/{id}/approve` | Approve; writes the outbox row in the same transaction | JSON `{reviewer}` | `200`; `409` with the open reasons if anything is in doubt |
-| extractor | POST | `/invoices/{id}/reject` | Reject; releases the bill key | JSON `{reviewer, reason}` | `200`; `409` if not open |
+| extractor | PATCH | `/invoices/{id}` | Reviewer corrects or confirms fields; re-validated | JSON `{reviewer, fields: {name: value}, lines?}` | `200` invoice; `409` approved/rejected; `422` unknown field or no reviewer |
+| extractor | POST | `/invoices/{id}/approve` | Approve; writes the outbox row in the same transaction | JSON `{reviewer}` | `200`; `409` with the open reasons if anything is in doubt; `422` no reviewer |
+| extractor | POST | `/invoices/{id}/reject` | Reject; releases the bill key | JSON `{reviewer, reason}` | `200`; `409` if not open; `422` no reviewer |
 | recon | POST | `/payables` | Receive an approved purchase invoice (from the extractor's outbox); idempotent on (supplier GSTIN, FY, invoice number) | JSON `{supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, taxable_paise?, source_invoice_id}` | `201` payable; `200` same payable again; `409` `{error, differing_fields, existing}`; `422` invalid, with every problem |
 | recon | GET | `/payables` | List payables in id order | `?supplier_gstin=`, `?after_id=`, `?limit=` (default 100, max 1,000) | `200` `{payables, next_after_id}` |
 | recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
@@ -1007,6 +1007,8 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | recon | GET | `/matches` | A run's order, batch or payable matches | `?type=` (required), `?run_id=`, `?date_from=`, `?date_to=`, `?limit=`, `?after=` | `200` `{run_id, type, matches, next_after}` |
 | recon | GET | `/reports/daily` | Auto-match rate and ₹ at risk per IST day | `?run_id=`, `?date=` or `?date_from=` / `?date_to=` | `200` daily report |
 | recon | GET | `/summary` | Whole-run totals for the dashboard: match counts, exceptions by kind and status, ₹ at risk | `?run_id=` (default: latest succeeded run) | `200` summary; `404` no run yet |
+
+**Who acted.** PATCH, approve and reject record a reviewer on the invoice's event. An `X-Reviewer` header, which the dashboard's nginx sets to the signed-in user (overwriting anything the browser sent), replaces the body's `reviewer`; a direct API caller names itself in the body. A blank or over-100-character reviewer is `422`. `PATCH /exceptions/{id}` follows the same rule (decision 42).
 
 **`GET /health`** runs `SELECT 1` on the connection pool.
 

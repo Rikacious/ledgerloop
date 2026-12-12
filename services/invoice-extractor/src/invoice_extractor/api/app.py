@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from invoice_extractor.config import Settings
 from invoice_extractor.db import store
@@ -55,10 +55,27 @@ def sniff_media_type(data: bytes) -> str | None:
     return None
 
 
+# The header the dashboard's nginx sets to the signed-in user, overwriting any value the
+# browser sent (decision 42). A caller without the proxy names itself in the body.
+REVIEWER_HEADER = "x-reviewer"
+MAX_REVIEWER = 100
+
+
+def reviewer_of(request: Request, named: str | None) -> str:
+    """Who is acting: the X-Reviewer header when present, else the body's `reviewer`."""
+    header = request.headers.get(REVIEWER_HEADER)
+    who = (header if header is not None else named or "").strip()
+    if not who:
+        raise HTTPException(422, "reviewer is required")
+    if len(who) > MAX_REVIEWER:
+        raise HTTPException(422, f"reviewer is longer than {MAX_REVIEWER} characters")
+    return who
+
+
 class Correction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reviewer: str = Field(min_length=1)
+    reviewer: str | None = None  # see reviewer_of
     # Header field -> value as printed (or null). Sending the current value confirms it.
     fields: dict[str, str | None] = {}
     lines: list[LineRead] | None = None  # replaces all line items
@@ -67,7 +84,7 @@ class Correction(BaseModel):
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reviewer: str = Field(min_length=1)
+    reviewer: str | None = None  # see reviewer_of
     reason: str = ""
 
 
@@ -99,6 +116,7 @@ def invoice_out(row: dict, paise_per_usd: int) -> dict:
                 "grand_total_paise": row["grand_total_paise"],
             },
             "duplicate_of": row["duplicate_of"],
+            "events": row["events"],
             "extraction": {
                 "model": row["model"],
                 "served_model": row["served_model"],
@@ -301,6 +319,7 @@ def create_app(
 
     @app.patch("/invoices/{invoice_id}")
     async def correct(request: Request, invoice_id: int, body: Correction) -> dict:
+        reviewer = reviewer_of(request, body.reviewer)
         unknown = set(body.fields) - set(HEADER_FIELDS)
         if unknown:
             raise HTTPException(422, f"unknown fields: {sorted(unknown)}")
@@ -367,7 +386,7 @@ def create_app(
                     conn,
                     invoice_id,
                     "corrected",
-                    body.reviewer,
+                    reviewer,
                     {
                         "fields": sorted(body.fields),
                         "lines": body.lines is not None,
@@ -378,6 +397,7 @@ def create_app(
 
     @app.post("/invoices/{invoice_id}/approve")
     async def approve(request: Request, invoice_id: int, body: Decision) -> dict:
+        reviewer = reviewer_of(request, body.reviewer)
         async with request.app.state.pool.connection() as conn:
             async with conn.transaction():
                 cur = await conn.execute(
@@ -420,11 +440,12 @@ def create_app(
                     "INSERT INTO extractor.outbox (invoice_id, payload) VALUES (%s, %s)",
                     (invoice_id, Jsonb(payload)),
                 )
-                await store.add_event(conn, invoice_id, "approved", body.reviewer)
+                await store.add_event(conn, invoice_id, "approved", reviewer)
             return await load(conn, invoice_id)
 
     @app.post("/invoices/{invoice_id}/reject")
     async def reject(request: Request, invoice_id: int, body: Decision) -> dict:
+        reviewer = reviewer_of(request, body.reviewer)
         async with request.app.state.pool.connection() as conn:
             async with conn.transaction():
                 cur = await conn.execute(
@@ -436,7 +457,7 @@ def create_app(
                     await load(conn, invoice_id)  # 404 if missing
                     raise HTTPException(409, "only an open invoice can be rejected")
                 await store.add_event(
-                    conn, invoice_id, "rejected", body.reviewer, {"reason": body.reason}
+                    conn, invoice_id, "rejected", reviewer, {"reason": body.reason}
                 )
             return await load(conn, invoice_id)
 

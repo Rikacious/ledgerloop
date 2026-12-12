@@ -128,11 +128,11 @@ class Harness:
     def get(self, path: str, **params) -> httpx.Response:
         return self.run(self.client.get(path, params=params))
 
-    def post(self, path: str, body: dict) -> httpx.Response:
-        return self.run(self.client.post(path, json=body))
+    def post(self, path: str, body: dict, headers: dict | None = None) -> httpx.Response:
+        return self.run(self.client.post(path, json=body, headers=headers))
 
-    def patch(self, path: str, body: dict) -> httpx.Response:
-        return self.run(self.client.patch(path, json=body))
+    def patch(self, path: str, body: dict, headers: dict | None = None) -> httpx.Response:
+        return self.run(self.client.patch(path, json=body, headers=headers))
 
     def sql(self, query: str, params=()):
         with psycopg.connect(self.settings.database_url, autocommit=True) as conn:
@@ -471,3 +471,29 @@ def test_outbox_retries_404_but_gives_up_on_409(h) -> None:
         assert events[-1] == ("send_failed",)
     finally:
         h.recon.force = None
+
+
+def test_the_signed_in_reviewer_is_recorded_not_the_name_in_the_body(h) -> None:
+    f = clean_pdfs(h)[6]
+    h.answer(f)
+    inv = h.upload(f).json()
+    url = f"/invoices/{inv['id']}"
+
+    # No reviewer anywhere: refused, nothing written.
+    assert h.post(f"{url}/approve", {}).status_code == 422
+    assert h.post(f"{url}/approve", {}, {"X-Reviewer": "  "}).status_code == 422
+    assert h.post(f"{url}/approve", {"reviewer": "r" * 101}).status_code == 422
+    assert h.get(url).json()["status"] == "extracted"
+
+    # Through the dashboard's proxy the header wins over the body.
+    confirmed = h.patch(url, {"reviewer": "mallory", "fields": {}}, {"X-Reviewer": "asha"})
+    assert confirmed.status_code == 200
+    approved = h.post(f"{url}/approve", {}, {"X-Reviewer": "asha"})
+    assert approved.status_code == 200, approved.text
+
+    events = approved.json()["events"]
+    assert [(e["event"], e["actor"]) for e in events] == [
+        ("uploaded", ""),
+        ("corrected", "asha"),
+        ("approved", "asha"),
+    ]
