@@ -306,7 +306,7 @@ Orders and settlement lines are linked by `payment_id` logically, not by a forei
 | `jobs_lease_only_when_running` | a job has a lease exactly while it is `running` |
 | `jobs_result_only_when_succeeded`, `jobs_attempts_within_max` | only a succeeded job has a result; `attempts ≤ max_attempts` |
 
-**Exception workflow** (migration `20261208140000_exception_workflow.sql`, §7.5): `exception_states (exception_key PK, status open|in_review|resolved|ignored, assignee, updated_at)`. No row means `open`. `exception_events (id, exception_key FK, from_status, to_status, assignee, note, created_at)` is append-only, indexed on `(exception_key, id)`. `exceptions.business_date` is the IST day an exception belongs to; it is null for runs made before the column existed.
+**Exception workflow** (migration `20261208140000_exception_workflow.sql`, §7.5): `exception_states (exception_key PK, status open|in_review|resolved|ignored, assignee, updated_at)`. No row means `open`. `exception_events (id, exception_key FK, from_status, to_status, assignee, note, actor, created_at)` is append-only, indexed on `(exception_key, id)`. `actor` (migration `20261212120000_exception_event_actor.sql`) is who made the change; null for older events and for calls that name nobody. `exceptions.business_date` is the IST day an exception belongs to; it is null for runs made before the column existed.
 
 **Jobs** (migration `20261208120000_jobs.sql`, §7.6): `jobs (id, kind, payload jsonb, status queued|running|succeeded|failed, attempts, max_attempts, run_after, lease_expires_at, locked_by, last_error, result jsonb, created_at, updated_at)`, indexed on `(status, run_after)` for the claim query. `recon_runs.job_id` (nullable FK) links a run to the job that produced it; it is null for `POST /recon-runs`.
 
@@ -551,13 +551,13 @@ Code: `recon/workflow.rs`, `routes/exceptions.rs`. Decision 20.
 
 **Status belongs to the key, not to the row.** Every run is a fresh snapshot and writes new exception rows, but the same problem gets the same `exception_key` in every run. The status is therefore stored once per key in `exception_states`, and every query that returns exceptions joins it (`coalesce(status, 'open')`). Resolving `excess_fee:pay_…` in run 7 means it shows as `resolved` in run 8, 9, … without anything being copied forward. An exception that disappears (it was fixed at the source) simply stops appearing, and its state row stays, harmlessly.
 
-**Changing it:** `PATCH /exceptions/{id}` with any of `status`, `assignee` (an empty string clears it) and `note`, by the id of the exception in any run. In one transaction it:
+**Changing it:** `PATCH /exceptions/{id}` with any of `status`, `assignee` (an empty string clears it) and `note`, by the id of the exception in any run, plus an optional `reviewer`: who is making the change. An `X-Reviewer` header, which the dashboard's nginx sets to the signed-in user, replaces the body's `reviewer` (decision 42). In one transaction it:
 1. creates the key's state row if it has none (`INSERT … ON CONFLICT DO NOTHING`);
 2. locks the state row (`SELECT … FOR UPDATE`), so two concurrent changes are serialised and each event's `from_status` is exact;
 3. updates the state;
-4. appends an event `(from_status, to_status, assignee, note)`.
+4. appends an event `(from_status, to_status, assignee, note, actor)`.
 
-An unknown status, an empty body or an unknown field is `422`, and nothing is written. `GET /exceptions/{id}/events` returns the key's history, oldest first.
+An unknown status, a body with none of status, assignee and note, an unknown field, or an empty or over-100-character reviewer is `422`, and nothing is written. `GET /exceptions/{id}/events` returns the key's history, oldest first.
 
 **Business date.** The matcher stamps every exception with the IST day it belongs to, for the daily report:
 - the order's business day for `missing_settlement`, `partial_payment` and `delayed_settlement`;
@@ -1002,7 +1002,7 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | recon | POST | `/reconciliations` | Queue a reconciliation run as a background job | optional JSON `{"as_of"}` | `202` `{job_id, status}` |
 | recon | GET | `/jobs/{id}` | A job's status, attempts, last error and result (`result.run_id`) | none | `200`, `404` |
 | recon | GET | `/exceptions` | The latest (or a given) run's exceptions with workflow status | `?run_id=`, `?kind=`, `?status=` (one or several, comma-separated), `?limit=`, `?after_id=` | `200` `{run_id, exceptions, next_after_id}`; `404` no run yet |
-| recon | PATCH | `/exceptions/{id}` | Change workflow status, assignee or note (§7.5) | JSON `{status?, assignee?, note?}` | `200` exception; `409` invalid transition |
+| recon | PATCH | `/exceptions/{id}` | Change workflow status, assignee or note (§7.5); the event records who (`X-Reviewer` header, else `reviewer`) | JSON `{status?, assignee?, note?, reviewer?}` | `200` exception; `422` invalid |
 | recon | GET | `/exceptions/{id}/events` | The exception key's status history | none | `200` `{exception_key, events}`, `404` |
 | recon | GET | `/matches` | A run's order, batch or payable matches | `?type=` (required), `?run_id=`, `?date_from=`, `?date_to=`, `?limit=`, `?after=` | `200` `{run_id, type, matches, next_after}` |
 | recon | GET | `/reports/daily` | Auto-match rate and ₹ at risk per IST day | `?run_id=`, `?date=` or `?date_from=` / `?date_to=` | `200` daily report |
@@ -1112,7 +1112,7 @@ Real response, from compose with two workers on the 100k dataset (2026-12-08):
 }
 ```
 
-**`GET /exceptions`** lists a run's exceptions with their workflow status: `run_id` (default: the latest succeeded run; `404` if there is none), `kind`, `status` (one status, or several separated by commas: `status=open,in_review` is everything still at risk, the same set `/summary` totals as `at_risk`; an unknown one anywhere in the list is `422`), `limit` (default 1,000, max 10,000), and the keyset cursor `after_id` / `next_after_id`. Each exception has the §7.5 fields plus `business_date`, `status` and `assignee`. `GET /recon-runs/{id}/exceptions` takes the same filters. **`PATCH /exceptions/{id}`** changes the status (§7.5) and returns the updated exception; **`GET /exceptions/{id}/events`** returns `{exception_key, events: [{id, from_status, to_status, assignee, note, created_at}]}`.
+**`GET /exceptions`** lists a run's exceptions with their workflow status: `run_id` (default: the latest succeeded run; `404` if there is none), `kind`, `status` (one status, or several separated by commas: `status=open,in_review` is everything still at risk, the same set `/summary` totals as `at_risk`; an unknown one anywhere in the list is `422`), `limit` (default 1,000, max 10,000), and the keyset cursor `after_id` / `next_after_id`. Each exception has the §7.5 fields plus `business_date`, `status` and `assignee`. `GET /recon-runs/{id}/exceptions` takes the same filters. **`PATCH /exceptions/{id}`** changes the status (§7.5) and returns the updated exception; **`GET /exceptions/{id}/events`** returns `{exception_key, events: [{id, from_status, to_status, assignee, note, actor, created_at}]}`.
 
 ```sh
 curl "http://localhost:8080/exceptions?status=open&kind=excess_fee"

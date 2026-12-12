@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
-use common::{get, import_set, patch_json, post_json};
+use common::{get, import_set, patch_json, patch_json_as, post_json};
 use serde_json::Value;
 use sqlx::PgPool;
 
@@ -288,4 +288,55 @@ async fn the_daily_report_adds_up_to_the_run(pool: PgPool) {
         at_risk(&before) - at_risk(&after),
         target["delta_paise"].as_i64().unwrap()
     );
+}
+
+#[sqlx::test]
+async fn each_event_records_who_made_the_change(pool: PgPool) {
+    import_set(&pool, "small").await;
+    new_run(&pool).await;
+    let (_, page) = get(&pool, "/exceptions?kind=missing_settlement&limit=1").await;
+    let id = page["exceptions"][0]["id"].as_i64().unwrap();
+    let uri = format!("/exceptions/{id}");
+
+    // No name anywhere: recorded as nobody.
+    patch_json(&pool, &uri, r#"{"note": "first look"}"#).await;
+    // A direct API caller names itself in the body.
+    patch_json(
+        &pool,
+        &uri,
+        r#"{"status": "in_review", "reviewer": "ravi"}"#,
+    )
+    .await;
+    // Through the dashboard, the signed-in user wins over a name in the body.
+    let (status, changed) = patch_json_as(
+        &pool,
+        &uri,
+        r#"{"status": "resolved", "reviewer": "someone-else"}"#,
+        Some("asha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+
+    let (_, history) = get(&pool, &format!("{uri}/events")).await;
+    let actors: Vec<Value> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["actor"].clone())
+        .collect();
+    assert_eq!(actors, [Value::Null, "ravi".into(), "asha".into()]);
+
+    // A reviewer alone changes nothing; an empty or overlong one is refused.
+    for body in [
+        r#"{"reviewer": "ravi"}"#.to_owned(),
+        r#"{"note": "x", "reviewer": "  "}"#.to_owned(),
+        format!(r#"{{"note": "x", "reviewer": "{}"}}"#, "r".repeat(101)),
+    ] {
+        let (status, _) = patch_json(&pool, &uri, &body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let (status, _) = patch_json_as(&pool, &uri, r#"{"note": "x"}"#, Some("")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, history) = get(&pool, &format!("{uri}/events")).await;
+    assert_eq!(history["events"].as_array().unwrap().len(), 3);
 }

@@ -3,6 +3,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -83,11 +84,24 @@ pub async fn list(
     list_page(&state, run_id, &params).await
 }
 
+/// The header the dashboard's nginx sets to the signed-in user, overwriting any value the
+/// browser sent (decision 42).
+pub const REVIEWER_HEADER: &str = "x-reviewer";
+
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(change): Json<Change>,
+    headers: HeaderMap,
+    Json(mut change): Json<Change>,
 ) -> Result<Json<StoredException>, ApiError> {
+    // The signed-in user wins over a name in the body, so a dashboard user can't record
+    // someone else. A caller without the proxy (the API directly) names itself in the body.
+    if let Some(reviewer) = headers.get(REVIEWER_HEADER) {
+        let reviewer = reviewer
+            .to_str()
+            .map_err(|_| ApiError::Unprocessable("X-Reviewer is not valid text".into()))?;
+        change.reviewer = Some(reviewer.to_owned());
+    }
     Ok(Json(workflow::update(&state.pool, id, change).await?))
 }
 

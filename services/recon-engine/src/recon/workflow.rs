@@ -27,15 +27,21 @@ pub fn check_status(status: &str) -> Result<(), String> {
     }
 }
 
-/// Body of `PATCH /exceptions/{id}`. Every field is optional, but at least one is needed.
-/// An empty `assignee` clears it.
+/// Body of `PATCH /exceptions/{id}`. Every field is optional, but at least one of status,
+/// assignee and note is needed. An empty `assignee` clears it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     pub status: Option<String>,
     pub assignee: Option<String>,
     pub note: Option<String>,
+    /// Who is making the change, recorded as the event's actor. The route replaces it with
+    /// the `X-Reviewer` header when the dashboard's proxy sends one.
+    pub reviewer: Option<String>,
 }
+
+/// Longest reviewer name accepted.
+const MAX_REVIEWER: usize = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowError {
@@ -54,6 +60,8 @@ pub struct Event {
     pub to_status: String,
     pub assignee: Option<String>,
     pub note: Option<String>,
+    /// Who made the change; null for older events and for calls that named nobody.
+    pub actor: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -79,6 +87,16 @@ pub async fn update(
     if let Some(status) = &change.status {
         check_status(status).map_err(WorkflowError::Invalid)?;
     }
+    let actor = match change.reviewer.as_deref().map(str::trim) {
+        None => None,
+        Some("") => return Err(WorkflowError::Invalid("reviewer is empty".into())),
+        Some(r) if r.chars().count() > MAX_REVIEWER => {
+            return Err(WorkflowError::Invalid(format!(
+                "reviewer is longer than {MAX_REVIEWER} characters"
+            )));
+        }
+        Some(r) => Some(r.to_owned()),
+    };
 
     let mut tx = pool.begin().await?;
     let key: String = sqlx::query_scalar("SELECT exception_key FROM exceptions WHERE id = $1")
@@ -117,14 +135,15 @@ pub async fn update(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO exception_events (exception_key, from_status, to_status, assignee, note)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO exception_events (exception_key, from_status, to_status, assignee, note, actor)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(&key)
     .bind(&from)
     .bind(&to)
     .bind(&assignee)
     .bind(&change.note)
+    .bind(&actor)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -153,7 +172,7 @@ pub async fn history(pool: &PgPool, id: i64) -> Result<Option<History>, sqlx::Er
         return Ok(None);
     };
     let events = sqlx::query_as(
-        "SELECT id, from_status, to_status, assignee, note, created_at
+        "SELECT id, from_status, to_status, assignee, note, actor, created_at
          FROM exception_events WHERE exception_key = $1 ORDER BY id",
     )
     .bind(&exception_key)

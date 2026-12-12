@@ -62,11 +62,21 @@ pub async fn post_json(pool: &PgPool, uri: &str, body: &str) -> (StatusCode, Val
 }
 
 pub async fn patch_json(pool: &PgPool, uri: &str, body: &str) -> (StatusCode, Value) {
-    let request = Request::patch(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_owned()))
-        .unwrap();
-    call(pool, request).await
+    patch_json_as(pool, uri, body, None).await
+}
+
+/// A PATCH as the dashboard's proxy sends it: with `X-Reviewer` set to the signed-in user.
+pub async fn patch_json_as(
+    pool: &PgPool,
+    uri: &str,
+    body: &str,
+    reviewer: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::patch(uri).header(header::CONTENT_TYPE, "application/json");
+    if let Some(r) = reviewer {
+        request = request.header("x-reviewer", r);
+    }
+    call(pool, request.body(Body::from(body.to_owned())).unwrap()).await
 }
 
 pub async fn upload(pool: &PgPool, set: &str, kind: &str, file: &str, account: Option<&str>) {
