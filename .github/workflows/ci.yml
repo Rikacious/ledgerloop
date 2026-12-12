@@ -142,7 +142,7 @@ jobs:
         run: uv run pytest
 
   web:
-    name: Web (tsc + vitest + build)
+    name: Web (tsc + oxlint + vitest + build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -156,7 +156,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: npm ci
         run: npm ci
-      - name: tsc
+      - name: tsc + oxlint
         run: npm run lint
       - name: vitest
         run: npm test

@@ -2,7 +2,7 @@
 
 > **Report 2 of 3.** Describes the system **as built**. Plans are in `BUILD_PLAN.md`, problems and fixes in `ENGINEERING_JOURNAL.md`, and per-session explainers with interview questions in `daily-reports/`.
 >
-> **Version:** 0.1 · **Last updated:** 2026-12-10
+> **Version:** 0.1 · **Last updated:** 2026-12-12
 
 <!-- HOW TO MAINTAIN THIS FILE
 - Update a section in the same change that alters the behaviour it describes.
@@ -959,7 +959,11 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 
 **Money** is formatted from integer paise with integer arithmetic only (`web/src/money.ts`): Indian grouping (₹1,23,456.78), and rates rounded half up to 0.01% from the integer pair. JSON numbers are exact up to 2^53 − 1 paise (about ₹90 lakh crore); `formatPaise` throws above that rather than show a wrong figure. Bar widths are the only float, and only for display.
 
-**Checks:** `npm run lint` (`tsc --noEmit`, strict), `npm test` (vitest, 13 tests on `money.ts`: grouping, zero, sign, the largest safe integer, refusing non-integers, rate rounding, nothing eligible), `npm run build`. CI job `web` runs all three. The panels themselves have no automated tests; they are checked by the demo (§10).
+**Checks:** `npm run lint` (`tsc --noEmit`, strict, then **oxlint** with the React hooks, accessibility, TypeScript and vitest rules, warnings as errors; `.oxlintrc.json`, decision 40), `npm test`, `npm run build`. CI job `web` runs all three. `npm test` is vitest in jsdom:
+- 13 tests on `money.ts`: grouping, zero, sign, the largest safe integer, refusing non-integers, rate rounding, nothing eligible;
+- 5 component tests (`App.test.tsx`, Testing Library) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the panels render a run; the status filter changes the total; the review queue still works when recon-engine is down; the empty state when there is no run; opening a row loads its reasons.
+
+**Loading data** (`useLoad.ts`). A hook takes a fetch function and a **key** naming what it loads (`summary`, `queue:0`, `invoice:21`). The effect depends only on that key and a reload counter, so the linter can check the dependency list; the fetch function goes through `useEffectEvent`, so it can close over anything without re-running the effect. "Loading" is derived during render from whether the last settled request matches the current key, so the hook never sets state synchronously inside its effect. A request that a newer one overtakes is aborted.
 
 **Build:** `web/Dockerfile` builds with `node:22-alpine` and serves `dist/` from `nginx:1.29-alpine`; compose service `web` on port 3000.
 
@@ -1210,7 +1214,7 @@ It runs as its own compose project, `ledgerloop-demo`, with its own database vol
 
 A first run on a fresh machine also builds three images; that time wasn't measured. The dashboard on this data is in [docs/img/dashboard.png](img/dashboard.png).
 
-**Dashboard development:** `cd web && npm ci && npm run dev` serves on :3000 with hot reload and proxies to the APIs on :8080 and :8090 (§7.11). On Windows, run `npm test` from an uppercase drive path (`C:\ledgerloop\web`): from `c:\...`, vitest 5 fails every suite with `TypeError: Cannot read properties of undefined (reading 'config')`.
+**Dashboard development:** `cd web && npm ci && npm run dev` serves on :3000 with hot reload and proxies to the APIs on :8080 and :8090 (§7.11). On Windows, run `npm test` from an uppercase drive path (`C:\ledgerloop\web`): from `c:\...`, vitest 5 fails every suite with `TypeError: Cannot read properties of undefined (reading 'config')` or, with a setup file, `Error: Vitest failed to find the current suite` (J-017).
 
 
 **Prerequisites**
@@ -1347,10 +1351,10 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Week 5:**
   - payable matching: 13 unit tests in `recon/payable_match.rs`, `tests/payable_matching.rs` against the `datagen-payments` answer key, and `payables-eval` (§12.4);
   - `tests/summary.rs`: `/summary` agrees with the run and the daily report, and follows workflow changes;
-  - the dashboard: 13 vitest tests on money formatting (§7.11); the panels are checked by the demo, not by automated tests;
+  - the dashboard: 18 vitest tests, 13 on money formatting and 5 component tests of the panels against a fake API (§7.11);
   - `invoice-eval`: 8 offline tests of its scoring and budget guard (§12.5).
 - **Counts (2026-12-09):** 130 Rust tests, 300 Python tests, 13 web tests.
-- **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), four jobs (the first two below, plus *eval* (above) and *web*: `tsc`, vitest, `vite build`):
+- **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), four jobs (the first two below, plus *eval* (above) and *web*: `tsc`, oxlint, vitest, `vite build`):
   - *rust:* Postgres 16 service container; `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
   - *python:* Postgres 16 service container (for the extractor's service tests); `uv sync --locked`, `ruff check`, `ruff format --check` (ruff ≥ 0.17 also checks Markdown files), `pytest`.
 
@@ -1910,6 +1914,7 @@ A further rule could ignore confidence on a null head whose label isn't printed.
 | 37 | The dashboard is served by nginx, which proxies both APIs under one origin (`/api/recon`, `/api/extractor`), resolving them per request | CORS on both services; recon-engine serving the static files | No backend change and no allowed-origin settings to keep in step; the browser never makes a cross-origin call. Serving from recon-engine would tie the frontend to one service and still need CORS for the extractor. Per-request resolution lets nginx start, and the other panels work, when a service is down | 2026-12-09 |
 | 38 | With no budget for paid API calls, invoice extraction is measured with a **local model through Ollama** (`qwen2.5vl:7b`, Q4_K_M), behind the same `Provider` interface, with the same prompt and JSON schema, at temperature 0. A Gemini free-tier provider is added for synthetic invoices only. `LLM_PROVIDER` selects the provider; Claude stays the default in code, but its accuracy is unmeasured | Paid Claude runs (the plan in §12.5); Gemini's free tier as the main measurement; text-layer-only input for PDFs; a smaller model that fits in 6 GB of VRAM (`qwen2.5vl:3b`, `gemma3:4b`) | The developer can't pay for any API. A local model costs ₹0 per invoice, needs no key, and keeps invoices on the machine. Gemini's free tier may use prompts to improve Google's products, so it can't be the path for real invoices. qwen2.5vl:7b is the strongest of the small vision models at reading documents and following a schema; it doesn't fit 6 GB, so about half runs on the CPU, which costs latency, not accuracy. PDFs go as text layer plus page images, closest to what Claude gets | 2026-12-09 |
 | 39 | A deterministic **normalisation step** between the model and the GST rules: dates read day first; a tax head cleared when its label isn't printed in the PDF text. The model's output is kept unchanged; changes are recorded | A prompt change; clearing CGST/SGST whenever CGST = SGST = IGST on a line (a pattern check); reading dates day first only when unambiguous (a day above 12 or a month name) | Both slips are systematic, so code fixes them for every model, and they're testable offline; a prompt change is model-specific and can't be verified without new runs. The pattern check would also work on scans, but it rewrites amounts from arithmetic alone and could hide a real double charge. The label check can't hide a wrong tax split, because the supplier printed those labels. Day-first is the Indian convention; unambiguous-only would still send about 40% of dates (days 1–12) to review. Checked on a new seed (2028) first, then the held-out set was re-scored once: 88.5% → 99.3% of fields, review 95.0% → 56.7%, slip-through 0 (§13) | 2026-12-09 |
+| 40 | **oxlint** for the dashboard (React hooks, accessibility, TypeScript and vitest rules, warnings as errors) | ESLint + typescript-eslint + eslint-plugin-react-hooks (the usual setup); the same but with TypeScript downgraded to 6.0; ESLint with a second TypeScript 6 installed only for linting | The dashboard uses TypeScript 7, the native compiler, which no longer ships the JavaScript API typescript-eslint needs (8.75 supports TypeScript below 6.1), so ESLint couldn't parse `.tsx`. oxlint parses TypeScript itself, so it doesn't depend on the compiler's version, and it has the hooks rules that mattered. Its first run found three real problems in `useLoad` (a missing `fn` dependency, an uncheckable `...deps` spread, state set synchronously in the effect). Cost: fewer rules than ESLint, and a less familiar tool | 2026-12-12 |
 
 ## 15. Security and privacy
 

@@ -5,7 +5,7 @@ import { useLoad } from "../useLoad";
 import { Problem } from "./Problem";
 
 function Reasons({ id }: { id: number }) {
-  const [load] = useLoad((s) => fetchInvoice(id, s), [id]);
+  const [load] = useLoad((s) => fetchInvoice(id, s), `invoice:${id}`);
   if (load.state === "loading") return <p className="muted">Loading reasons…</p>;
   if (load.state === "error") return <Problem error={load.error} />;
   return (
@@ -56,7 +56,7 @@ export function ReviewQueue() {
   // Keyset pages: the cursors seen so far, so "previous" is just popping one.
   const [cursors, setCursors] = useState<number[]>([0]);
   const after = cursors[cursors.length - 1];
-  const [load, reload] = useLoad((s) => fetchQueue(after, s), [after]);
+  const [load, reload] = useLoad((s) => fetchQueue(after, s), `queue:${after}`);
 
   return (
     <section className="panel wide">

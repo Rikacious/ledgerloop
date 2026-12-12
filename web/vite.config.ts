@@ -1,5 +1,5 @@
-import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { defineConfig } from "vitest/config";
 
 // The same paths as nginx in production (web/nginx.conf), so the app never needs CORS:
 // /api/recon/*     -> recon-engine  (:8080)
@@ -15,5 +15,9 @@ export default defineConfig({
       "/api/recon": { target: RECON, rewrite: (p) => p.replace(/^\/api\/recon/, "") },
       "/api/extractor": { target: EXTRACTOR, rewrite: (p) => p.replace(/^\/api\/extractor/, "") },
     },
+  },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./src/test/setup.ts"],
   },
 });

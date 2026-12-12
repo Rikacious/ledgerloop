@@ -7,7 +7,7 @@ import { ReviewQueue } from "./panels/ReviewQueue";
 import { useLoad } from "./useLoad";
 
 function Recon() {
-  const [load, reload] = useLoad((s) => fetchSummary(s), []);
+  const [load, reload] = useLoad((s) => fetchSummary(s), "summary");
   if (load.state === "loading") return <p className="muted">Loading the latest run…</p>;
   if (load.state === "error") {
     if (load.error instanceof ApiError && load.error.status === 404) {
