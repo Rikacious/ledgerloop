@@ -1173,7 +1173,7 @@ Orders and settlement lines are read from the current tables, so rows imported a
 | `DATABASE_URL` | recon-engine | none (required) | Postgres connection string. In compose: `postgres://ledgerloop:ledgerloop@db:5432/ledgerloop` (local dev credentials only). Also used by `cargo test` for `#[sqlx::test]`. |
 | `BIND_ADDR` | recon-engine | `0.0.0.0:8080` | Address the HTTP server listens on. |
 | `RUST_LOG` | recon-engine | `info` | `tracing` filter, e.g. `info,recon_engine=debug`. |
-| `MAX_UPLOAD_MB` | recon-engine | `200` | Largest file `POST /imports` accepts (1M orders is about 90 MB). Applies only to that route; others keep axum's 2 MB default. |
+| `MAX_UPLOAD_MB` | recon-engine | `200` | Largest file `POST /imports` accepts (1M orders is about 90 MB). Applies only to that route; others keep axum's 2 MB default. The dashboard's nginx allows the same 200 MB on `/api/recon/` (`client_max_body_size` in `web/nginx.conf`); change both together. |
 | `ROLE` | recon-engine | `all` | `api` (HTTP only), `worker` (job loop only) or `all` (both). Compose: one `api`, two `worker` (§7.6). |
 | `JOB_LEASE_SECS` | recon-engine | `60` | How long a claimed job is held without a heartbeat. |
 | `JOB_HEARTBEAT_SECS` | recon-engine | `20` | Lease renewal interval; at most half the lease (checked at startup). |
@@ -1194,7 +1194,7 @@ Orders and settlement lines are read from the current tables, so rows imported a
 | `LLM_MAX_RETRIES` | extractor | `2` | SDK retries for 429 / 5xx / connection errors. |
 | `LLM_MAX_CONCURRENCY`, `LLM_REQUESTS_PER_MIN` | extractor | `4`, `50` | In-process rate limit, per replica (§7.7). |
 | `USD_INR` | extractor | `88.00` | **An assumption**, not a live rate: converts the LLM cost to ₹. Update it when reporting. |
-| `MAX_INVOICE_MB` | extractor | `10` | Largest upload. |
+| `MAX_INVOICE_MB` | extractor | `10` | Largest upload. The dashboard's nginx allows the same 10 MB on `/api/extractor/`, with a 180 s read timeout because extraction runs inside the request. |
 | `RECON_URL` | extractor | `http://localhost:8080` | Where the outbox sends `POST /payables`. |
 | `OUTBOX_POLL_MS`, `OUTBOX_LEASE_SECS` | extractor | `1000`, `30` | Idle poll interval; how long a claimed row is held. |
 | `OUTBOX_BACKOFF_BASE_SECS`, `OUTBOX_BACKOFF_CAP_SECS` | extractor | `2`, `300` | Retry delay `base × 2^(attempt−1)`, capped, equal jitter. |
@@ -1961,6 +1961,7 @@ A further rule could ignore confidence on a null head whose label isn't printed.
 - **Dashboard sign-in** (decision 42). nginx asks for one username and password (HTTP basic auth) before it serves the page or proxies either API, including `/api/me`.
   - The password comes from `DASHBOARD_PASSWORD` in `.env` and is stored in the container only as a SHA-512 crypt hash (`web/40-basic-auth.sh`). With no password the container refuses to start rather than serve the data unprotected, and a username outside `[A-Za-z0-9._-]{1,64}` is refused too.
   - nginx sets `X-Reviewer` to the signed-in user on every proxied request, replacing anything the browser sent. Both services record it as who approved, rejected, corrected or changed an exception, so a signed-in user can't act in someone else's name (checked: a request sending `X-Reviewer: mallory` was recorded as the signed-in user).
+  - Uploads through the proxy are capped at each service's own limit: 200 MB for statement files, 10 MB for invoices (`client_max_body_size`). nginx refuses anything larger with a 413 before it reaches the service.
   - Basic auth sends the password with every request, so it is only safe over HTTPS, which the local demo doesn't have; one shared account has no roles; there is no sign-out short of closing the browser.
 - **The APIs themselves have no authentication.** On :8080 and :8090 they trust whoever can reach them, including a `reviewer` named in the body or an `X-Reviewer` header. So they must stay on a private network, reachable only through the dashboard's proxy (§16).
 
