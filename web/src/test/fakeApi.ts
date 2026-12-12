@@ -5,19 +5,37 @@ import type { ExceptionPage, ExceptionRow, InvoiceDetail, QueuePage, Summary } f
 
 export type Route = { status?: number; body?: unknown } | "network-error";
 
-export function stubApi(routes: Record<string, Route>) {
-  const calls: string[] = [];
-  const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
-    const url = String(input);
-    calls.push(url);
-    const route = routes[url];
-    if (route === undefined) throw new Error(`unexpected request: ${url}`);
-    if (route === "network-error") throw new TypeError("Failed to fetch");
-    return new Response(JSON.stringify(route.body ?? {}), {
-      status: route.status ?? 200,
-      headers: { "Content-Type": "application/json" },
-    });
-  });
+export interface SentRequest {
+  method: string;
+  url: string;
+  body: unknown;
+}
+
+/**
+ * Routes are keyed by URL for a GET and by "METHOD URL" otherwise. A route may be a function
+ * of the request, for an answer that changes after a write. Returns the URLs requested, in
+ * order, with every request (method, URL, parsed JSON body) on `.sent`.
+ */
+export function stubApi(routes: Record<string, Route | ((req: SentRequest) => Route)>) {
+  const sent: SentRequest[] = [];
+  const calls = Object.assign([] as string[], { sent });
+  const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+    async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const req = { method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined };
+      calls.push(url);
+      sent.push(req);
+      const found = routes[method === "GET" ? url : `${method} ${url}`];
+      if (found === undefined) throw new Error(`unexpected request: ${method} ${url}`);
+      const route = typeof found === "function" ? found(req) : found;
+      if (route === "network-error") throw new TypeError("Failed to fetch");
+      return new Response(JSON.stringify(route.body ?? {}), {
+        status: route.status ?? 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  );
   vi.stubGlobal("fetch", fetchMock);
   return calls;
 }
@@ -116,6 +134,7 @@ export const INVOICE_21: InvoiceDetail = {
     grand_total_paise: 17_04_715_00,
   },
   duplicate_of: 16,
+  events: [{ event: "uploaded", actor: "", detail: {}, at: "2026-12-12T05:00:00Z" }],
   extraction: { model: "fake", latency_ms: 1200, cost_inr_paise: 0, cache_hit: false },
   created_at: "2026-12-12T05:00:00Z",
 };

@@ -1,6 +1,17 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router";
-import { fetchInvoice, fetchInvoices, type InvoiceDetail, type QueueItem, type ReadValue } from "../api";
+import {
+  ApiError,
+  approveInvoice,
+  correctInvoice,
+  fetchInvoice,
+  fetchInvoices,
+  rejectInvoice,
+  type InvoiceDetail,
+  type QueueItem,
+  type Reason,
+  type ReadValue,
+} from "../api";
 import { Drawer } from "../components/Drawer";
 import { Problem } from "../components/Problem";
 import { Badge, Card, Empty, Pager, Skeleton } from "../components/ui";
@@ -14,6 +25,7 @@ import {
   ruleLabel,
 } from "../labels";
 import { formatPaise } from "../money";
+import { useAction } from "../useAction";
 import { useLoad } from "../useLoad";
 
 const TABS: { value: string; label: string }[] = [
@@ -48,9 +60,171 @@ function Confidence({ c }: { c: ReadValue["confidence"] }) {
   return <Badge tone={c === "low" ? "bad" : "warn"}>{c}</Badge>;
 }
 
-function Body({ inv }: { inv: InvoiceDetail }) {
+const OPEN = ["needs_review", "extracted"];
+
+const EVENT_LABEL: Record<string, string> = {
+  uploaded: "Uploaded",
+  corrected: "Corrected",
+  approved: "Approved",
+  rejected: "Rejected",
+  sent: "Sent to recon-engine",
+  send_failed: "Sending failed, will retry",
+};
+
+/** The reasons a 409 from approve carries, or none. */
+function openReasons(error: Error | null): Reason[] {
+  if (!(error instanceof ApiError) || error.status !== 409) return [];
+  const detail = (error.body as { detail?: { reasons?: Reason[] } } | undefined)?.detail;
+  return detail?.reasons ?? [];
+}
+
+/**
+ * The header fields as editable values. Saving sends every field changed here plus every
+ * field a reason points at: having looked at a flagged value and left it, the reviewer
+ * confirms it as read, which is how the API clears a doubt.
+ */
+function CorrectForm({
+  inv,
+  onSaved,
+  onCancel,
+}: {
+  inv: InvoiceDetail;
+  onSaved: (inv: InvoiceDetail) => void;
+  onCancel: () => void;
+}) {
+  const f = inv.fields;
+  const original = (k: string) => (f && k in f ? (f[k] as ReadValue).value : null) ?? "";
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(Object.keys(FIELD_NAMES).map((k) => [k, original(k)])),
+  );
+  const flagged = new Set(
+    inv.reasons.map((r) => r.field).filter((x): x is string => !!x && x in FIELD_NAMES),
+  );
+  const action = useAction();
+  const payload = Object.fromEntries(
+    Object.keys(FIELD_NAMES)
+      .filter((k) => values[k] !== original(k) || flagged.has(k))
+      .map((k) => [k, values[k].trim() === "" ? null : values[k].trim()]),
+  );
+
+  return (
+    <form
+      className="form"
+      onSubmit={async (ev) => {
+        ev.preventDefault();
+        const saved = await action.run(() => correctInvoice(inv.id, payload));
+        if (saved) onSaved(saved);
+      }}
+    >
+      <p className="muted small">
+        Type the value as printed on the invoice; leave it empty if it isn't printed. Saving
+        also confirms the flagged fields{flagged.size > 0 ? " (highlighted)" : ""} as shown.
+      </p>
+      <div className="table-wrap">
+        <table className="fields">
+          <tbody>
+            {Object.keys(FIELD_NAMES).map((k) => (
+              <tr key={k} className={flagged.has(k) ? "flagged" : ""}>
+                <th scope="row">
+                  <label htmlFor={`field-${k}`}>{fieldLabel(k)}</label>
+                </th>
+                <td>
+                  <input
+                    id={`field-${k}`}
+                    aria-label={fieldLabel(k)}
+                    value={values[k]}
+                    placeholder="not printed"
+                    onChange={(ev) => setValues({ ...values, [k]: ev.target.value })}
+                  />
+                </td>
+                <td className="muted mono small">
+                  {f && k in f ? ((f[k] as ReadValue).evidence ?? "") : ""}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {action.error && <Problem error={action.error} service="invoice-extractor" />}
+      <div className="form-actions">
+        <button type="button" onClick={onCancel} disabled={action.busy}>
+          Cancel
+        </button>
+        <button
+          type="submit"
+          className="primary"
+          disabled={action.busy || Object.keys(payload).length === 0}
+        >
+          {action.busy ? "Saving…" : "Save and re-check"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function RejectForm({
+  inv,
+  onSaved,
+  onCancel,
+}: {
+  inv: InvoiceDetail;
+  onSaved: (inv: InvoiceDetail) => void;
+  onCancel: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const action = useAction();
+  return (
+    <form
+      className="form"
+      onSubmit={async (ev) => {
+        ev.preventDefault();
+        const saved = await action.run(() => rejectInvoice(inv.id, reason.trim()));
+        if (saved) onSaved(saved);
+      }}
+    >
+      <label>
+        Why reject it?
+        <textarea
+          rows={2}
+          required
+          value={reason}
+          placeholder="For example: a duplicate of invoice #16, or not our bill"
+          onChange={(ev) => setReason(ev.target.value)}
+        />
+      </label>
+      {action.error && <Problem error={action.error} service="invoice-extractor" />}
+      <div className="form-actions">
+        <button type="button" onClick={onCancel} disabled={action.busy}>
+          Cancel
+        </button>
+        <button type="submit" className="danger" disabled={action.busy || !reason.trim()}>
+          {action.busy ? "Rejecting…" : "Reject invoice"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Body({
+  initial,
+  onChanged,
+}: {
+  initial: InvoiceDetail;
+  onChanged: () => void;
+}) {
+  // The invoice as last returned: every action answers with the updated invoice.
+  const [inv, setInv] = useState(initial);
+  const [mode, setMode] = useState<"view" | "correct" | "reject">("view");
+  const approve = useAction();
+  const saved = (next: InvoiceDetail) => {
+    setInv(next);
+    setMode("view");
+    approve.clear();
+    onChanged();
+  };
   const f = inv.fields;
   const lines = f?.lines ?? [];
+  const blocking = openReasons(approve.error);
   return (
     <>
       <div className="detail-amount">
@@ -60,6 +234,54 @@ function Body({ inv }: { inv: InvoiceDetail }) {
         </strong>
         <StatusBadge status={inv.status} />
       </div>
+
+      {OPEN.includes(inv.status) && mode === "view" && (
+        <div className="actions">
+          <button
+            className="primary"
+            disabled={approve.busy || inv.status !== "extracted"}
+            onClick={async () => {
+              const next = await approve.run(() => approveInvoice(inv.id));
+              if (next) saved(next);
+            }}
+          >
+            {approve.busy ? "Approving…" : "Approve"}
+          </button>
+          <button onClick={() => setMode("correct")}>Correct fields</button>
+          <button className="danger-outline" onClick={() => setMode("reject")}>
+            Reject
+          </button>
+          {inv.status === "needs_review" && (
+            <span className="muted small">
+              Approve is possible once nothing is in doubt: correct the fields, or confirm them
+              as read.
+            </span>
+          )}
+        </div>
+      )}
+      {approve.error && (
+        <div>
+          <Problem error={approve.error} service="invoice-extractor" />
+          {blocking.length > 0 && (
+            <ul className="reasons">
+              {blocking.map((r, i) => (
+                <li key={i} className={`reason reason-${reasonTone(r.code)}`}>
+                  {reasonLabel(r.code, r.field)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {inv.status === "approved" && (
+        <p className="callout callout-good">
+          Approved. It is queued for recon-engine, which matches it against bank payments.
+        </p>
+      )}
+      {mode === "reject" && (
+        <RejectForm inv={inv} onSaved={saved} onCancel={() => setMode("view")} />
+      )}
+
       {inv.duplicate_of !== null && (
         <p className="callout callout-bad">
           The same bill (supplier, number and financial year) as invoice #{inv.duplicate_of}.
@@ -84,7 +306,9 @@ function Body({ inv }: { inv: InvoiceDetail }) {
       )}
 
       <h3>What was read</h3>
-      {f === null ? (
+      {mode === "correct" ? (
+        <CorrectForm inv={inv} onSaved={saved} onCancel={() => setMode("view")} />
+      ) : f === null ? (
         <p className="muted">Nothing could be read from this file.</p>
       ) : (
         <div className="table-wrap">
@@ -170,6 +394,20 @@ function Body({ inv }: { inv: InvoiceDetail }) {
         </>
       )}
 
+      <h3>History</h3>
+      <ol className="timeline">
+        {inv.events.map((ev, i) => (
+          <li key={i}>
+            <strong>{EVENT_LABEL[ev.event] ?? ev.event}</strong>
+            {ev.actor && <span className="muted"> by {ev.actor}</span>}
+            {typeof ev.detail.reason === "string" && ev.detail.reason && (
+              <p>{ev.detail.reason}</p>
+            )}
+            <div className="muted small">{formatDateTime(ev.at)}</div>
+          </li>
+        ))}
+      </ol>
+
       <h3>File</h3>
       <dl className="facts">
         <div>
@@ -196,7 +434,15 @@ function Body({ inv }: { inv: InvoiceDetail }) {
   );
 }
 
-function Detail({ item, onClose }: { item: QueueItem; onClose: () => void }) {
+function Detail({
+  item,
+  onClose,
+  onChanged,
+}: {
+  item: QueueItem;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
   const [load] = useLoad((s) => fetchInvoice(item.id, s), `invoice:${item.id}`);
   return (
     <Drawer
@@ -212,7 +458,7 @@ function Detail({ item, onClose }: { item: QueueItem; onClose: () => void }) {
     >
       {load.state === "loading" && <Skeleton rows={10} />}
       {load.state === "error" && <Problem error={load.error} service="invoice-extractor" />}
-      {load.state === "ok" && <Body inv={load.data} />}
+      {load.state === "ok" && <Body initial={load.data} onChanged={onChanged} />}
     </Drawer>
   );
 }
@@ -225,6 +471,8 @@ function List({ status }: { status: string }) {
     `invoices:${status}:${after}`,
   );
   const [open, setOpen] = useState<QueueItem | null>(null);
+  // Changed while its panel was open: the list reloads when the panel closes.
+  const [changed, setChanged] = useState(false);
   const tab = TABS.find((t) => t.value === status);
 
   return (
@@ -286,7 +534,19 @@ function List({ status }: { status: string }) {
             />
           </>
         ))}
-      {open && <Detail item={open} onClose={() => setOpen(null)} />}
+      {open && (
+        <Detail
+          item={open}
+          onChanged={() => setChanged(true)}
+          onClose={() => {
+            setOpen(null);
+            if (changed) {
+              setChanged(false);
+              reload();
+            }
+          }}
+        />
+      )}
     </Card>
   );
 }

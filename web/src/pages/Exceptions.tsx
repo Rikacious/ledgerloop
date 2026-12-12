@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router";
-import { fetchExceptions, fetchHistory, type ExceptionRow } from "../api";
+import { changeException, fetchExceptions, fetchHistory, type ExceptionRow } from "../api";
 import { Drawer } from "../components/Drawer";
 import { Problem } from "../components/Problem";
 import { Badge, Card, Empty, Pager, Skeleton } from "../components/ui";
@@ -14,6 +14,7 @@ import {
   type Area,
 } from "../labels";
 import { formatPaise } from "../money";
+import { useAction } from "../useAction";
 import { useLoad } from "../useLoad";
 
 const STATUS_FILTERS: { value: string; label: string }[] = [
@@ -43,8 +44,8 @@ function StatusBadge({ status }: { status: string }) {
   return <Badge tone={s.tone}>{s.label}</Badge>;
 }
 
-function HistoryList({ id }: { id: number }) {
-  const [load] = useLoad((s) => fetchHistory(id, s), `history:${id}`);
+function HistoryList({ id, version }: { id: number; version: number }) {
+  const [load] = useLoad((s) => fetchHistory(id, s), `history:${id}:${version}`);
   if (load.state === "loading") return <Skeleton rows={2} />;
   if (load.state === "error") return <Problem error={load.error} service="recon-engine" />;
   if (load.data.events.length === 0)
@@ -54,18 +55,103 @@ function HistoryList({ id }: { id: number }) {
       {load.data.events.map((ev) => (
         <li key={ev.id}>
           <div>
-            <StatusBadge status={ev.from_status} /> → <StatusBadge status={ev.to_status} />
-            {ev.assignee && <span className="muted"> · {ev.assignee}</span>}
+            {ev.from_status === ev.to_status ? (
+              <StatusBadge status={ev.to_status} />
+            ) : (
+              <>
+                <StatusBadge status={ev.from_status} /> → <StatusBadge status={ev.to_status} />
+              </>
+            )}
+            {ev.assignee && <span className="muted"> · assigned to {ev.assignee}</span>}
           </div>
           {ev.note && <p>{ev.note}</p>}
-          <div className="muted small">{formatDateTime(ev.created_at)}</div>
+          <div className="muted small">
+            {ev.actor ? <>{ev.actor} · </> : null}
+            {formatDateTime(ev.created_at)}
+          </div>
         </li>
       ))}
     </ol>
   );
 }
 
-function Detail({ e, onClose }: { e: ExceptionRow; onClose: () => void }) {
+/** Status, assignee and a note; saving records an event under the signed-in user. */
+function ChangeForm({ e, onSaved }: { e: ExceptionRow; onSaved: (e: ExceptionRow) => void }) {
+  const [status, setStatus] = useState(e.status);
+  const [assignee, setAssignee] = useState(e.assignee ?? "");
+  const [note, setNote] = useState("");
+  const action = useAction();
+  const change = {
+    ...(status !== e.status && { status }),
+    ...(assignee.trim() !== (e.assignee ?? "") && { assignee: assignee.trim() }),
+    ...(note.trim() && { note: note.trim() }),
+  };
+  const nothing = Object.keys(change).length === 0;
+
+  return (
+    <form
+      className="form"
+      onSubmit={async (ev) => {
+        ev.preventDefault();
+        const saved = await action.run(() => changeException(e.id, change));
+        if (saved) {
+          setNote("");
+          onSaved(saved);
+        }
+      }}
+    >
+      <div className="form-row">
+        <label>
+          Status
+          <select value={status} onChange={(ev) => setStatus(ev.target.value)}>
+            {Object.entries(EXCEPTION_STATUS).map(([v, s]) => (
+              <option key={v} value={v}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Assigned to
+          <input
+            value={assignee}
+            placeholder="nobody"
+            maxLength={100}
+            onChange={(ev) => setAssignee(ev.target.value)}
+          />
+        </label>
+      </div>
+      <label>
+        Note
+        <textarea
+          rows={2}
+          value={note}
+          placeholder="What you found or did (optional)"
+          onChange={(ev) => setNote(ev.target.value)}
+        />
+      </label>
+      {action.error && <Problem error={action.error} service="recon-engine" />}
+      <div className="form-actions">
+        <button type="submit" className="primary" disabled={nothing || action.busy}>
+          {action.busy ? "Saving…" : "Save"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Detail({
+  row,
+  onClose,
+  onChanged,
+}: {
+  row: ExceptionRow;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  // The row as last saved: the form's response replaces it, and the history reloads.
+  const [e, setE] = useState(row);
+  const [version, setVersion] = useState(0);
   const info = kindInfo(e.kind);
   const refs: [string, string | number | null][] = [
     ["Order", e.order_ref],
@@ -111,8 +197,18 @@ function Detail({ e, onClose }: { e: ExceptionRow; onClose: () => void }) {
           </dd>
         </div>
       </dl>
+      <h3>Update</h3>
+      <ChangeForm
+        key={version}
+        e={e}
+        onSaved={(saved) => {
+          setE(saved);
+          setVersion((v) => v + 1);
+          onChanged();
+        }}
+      />
       <h3>History</h3>
-      <HistoryList id={e.id} />
+      <HistoryList id={e.id} version={version} />
     </Drawer>
   );
 }
@@ -125,6 +221,8 @@ function List({ kind, status }: { kind: string; status: string }) {
     `exceptions:${kind}:${status}:${after}`,
   );
   const [open, setOpen] = useState<ExceptionRow | null>(null);
+  // Changed while its panel was open: the list reloads when the panel closes.
+  const [changed, setChanged] = useState(false);
 
   return (
     <Card
@@ -184,7 +282,19 @@ function List({ kind, status }: { kind: string; status: string }) {
             />
           </>
         ))}
-      {open && <Detail e={open} onClose={() => setOpen(null)} />}
+      {open && (
+        <Detail
+          row={open}
+          onChanged={() => setChanged(true)}
+          onClose={() => {
+            setOpen(null);
+            if (changed) {
+              setChanged(false);
+              reload();
+            }
+          }}
+        />
+      )}
     </Card>
   );
 }

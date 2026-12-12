@@ -1,8 +1,21 @@
 import { Link, NavLink, Outlet, Route, Routes } from "react-router";
+import { fetchMe } from "./api";
 import { Empty } from "./components/ui";
 import { Exceptions } from "./pages/Exceptions";
 import { Invoices } from "./pages/Invoices";
 import { Overview } from "./pages/Overview";
+import { useLoad } from "./useLoad";
+
+/** Who the proxy signed in; every action taken here is recorded under this name. */
+function SignedIn() {
+  const [me] = useLoad((s) => fetchMe(s), "me");
+  if (me.state !== "ok") return null;
+  return (
+    <span className="signed-in" title="Approvals and changes are recorded under this name">
+      Signed in as <strong>{me.data.user}</strong>
+    </span>
+  );
+}
 
 function Layout() {
   return (
@@ -27,6 +40,7 @@ function Layout() {
           <span className="env-tag" title="Every figure comes from synthetic data">
             Demo data
           </span>
+          <SignedIn />
         </div>
       </header>
       <main>

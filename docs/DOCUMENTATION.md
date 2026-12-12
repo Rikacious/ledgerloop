@@ -957,7 +957,11 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 - **Loading, empty and error states** are per panel: grey placeholder rows while loading; a sentence for an empty list; "recon-engine is not reachable" for one service down while the rest of the page works.
 - **Narrow screens:** one column of figures, the navigation scrolls, and wide tables scroll sideways.
 
-**Read-only on purpose, for now.** Approving invoices and resolving exceptions stay in the APIs, so the dashboard has no write path. The chosen next step adds them behind HTTP basic auth at nginx, with the signed-in name recorded as the reviewer (§16).
+**Actions** (decision 42). Behind the sign-in, the side panels change things, and the top bar says who is signed in (`GET /api/me`):
+- **an invoice that is open** (needs review, or ready): *Approve* (enabled only when nothing is in doubt; if the service still refuses with `409`, the panel lists the reasons it sent); *Correct fields*, a form of the header fields, which sends every changed field plus every field a reason points at, so saving also confirms the flagged values as shown (that is how the API clears a doubt), and the invoice is re-checked; *Reject*, which needs a reason. Line items are not editable here (the API takes them; §16). The panel shows the invoice's history: who uploaded, corrected, approved or rejected it;
+- **an exception**: status, assignee and an optional note; *Save* is enabled once something changed. The history reloads and shows who made each change.
+- **No request names the reviewer.** nginx adds `X-Reviewer` with the signed-in user, and in development Vite's proxy adds `DEV_REVIEWER` (default `dev`) and answers `/api/me`.
+- Each action answers with the updated invoice or exception, which replaces what the panel shows. A list reloads when a panel that changed something closes.
 
 **Same origin.** The browser calls `/api/recon/*` and `/api/extractor/*`. In the container, nginx (`web/nginx.conf`) strips the prefix and proxies to `api:8080` and `extractor:8090`; in development, Vite's proxy does the same (`web/vite.config.ts`). Neither service needs CORS (decision 37).
 - nginx resolves the upstreams per request through Docker's DNS (`resolver 127.0.0.11`). With a fixed `proxy_pass http://extractor:8090`, nginx refuses to start when that service isn't running. With the resolver, only that panel fails, with a 502, shown as "invoice-extractor is not reachable" (measured: `/api/extractor/health` → 502 with the extractor stopped, while `/api/recon/summary` → 200).
@@ -974,7 +978,7 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 **Checks:** `npm run lint` (`tsc --noEmit`, strict, then **oxlint** with the React hooks, accessibility, TypeScript and vitest rules, warnings as errors; `.oxlintrc.json`, decision 40), `npm test`, `npm run build`. CI job `web` runs all three. `npm test` is vitest in jsdom:
 - 13 tests on `money.ts`: grouping, zero, sign, the largest safe integer, refusing non-integers, rate rounding, nothing eligible;
 - 24 tests on `labels.ts` and `format.ts`;
-- 10 component tests (`App.test.tsx`, Testing Library, each page rendered at its address in a `MemoryRouter`) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the overview's figures, grouping and links; recon-engine down; no run yet; the active navigation link and the not-found page; the exception filters (checked against the exact request); an exception's side panel with its history, and closing it; the review queue's reasons without opening an invoice; the status tabs; an invoice's side panel (reasons, fields, lines, GST checks). jsdom has no `showModal`, so `src/test/setup.ts` adds a stand-in.
+- 15 component tests (`App.test.tsx`, Testing Library, each page rendered at its address in a `MemoryRouter`) against a fake of both APIs (`src/test/fakeApi.ts`, which replaces `fetch`): the overview's figures, grouping and links; recon-engine down; no run yet; the active navigation link and the not-found page; the exception filters (checked against the exact request); an exception's side panel with its history, and closing it; the review queue's reasons without opening an invoice; the status tabs; an invoice's side panel (reasons, fields, lines, GST checks); the signed-in user; correcting fields (checked against the exact PATCH body: the changed field plus the flagged ones, and no reviewer) then approving; a refused approval listing what blocks it; rejecting only with a reason; changing an exception's status with a note, and its history showing who. The fake API records every request with its method and body. jsdom has no `showModal`, so `src/test/setup.ts` adds a stand-in.
 
 **Loading data** (`useLoad.ts`). A hook takes a fetch function and a **key** naming what it loads (`summary`, `queue:0`, `invoice:21`). The effect depends only on that key and a reload counter, so the linter can check the dependency list; the fetch function goes through `useEffectEvent`, so it can close over anything without re-running the effect. "Loading" is derived during render from whether the last settled request matches the current key, so the hook never sets state synchronously inside its effect. A request that a newer one overtakes is aborted.
 
@@ -1231,7 +1235,7 @@ It runs as its own compose project, `ledgerloop-demo`, with its own database vol
 
 A first run on a fresh machine also builds three images; that time wasn't measured. The dashboard on this data is in [docs/img/dashboard.png](img/dashboard.png).
 
-**Dashboard development:** `cd web && npm ci && npm run dev` serves on :3000 with hot reload and proxies to the APIs on :8080 and :8090 (§7.11). On Windows, run `npm test` from an uppercase drive path (`C:\ledgerloop\web`): from `c:\...`, vitest 5 fails every suite with `TypeError: Cannot read properties of undefined (reading 'config')` or, with a setup file, `Error: Vitest failed to find the current suite` (J-017).
+**Dashboard development:** `cd web && npm ci && npm run dev` serves on :3000 with hot reload and proxies to the APIs on :8080 and :8090 (§7.11). There is no sign-in in development: the proxy acts as `DEV_REVIEWER` (default `dev`). On Windows, run `npm test` from an uppercase drive path (`C:\ledgerloop\web`): from `c:\...`, vitest 5 fails every suite with `TypeError: Cannot read properties of undefined (reading 'config')` or, with a setup file, `Error: Vitest failed to find the current suite` (J-017).
 
 
 **Prerequisites**
@@ -1368,7 +1372,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Week 5:**
   - payable matching: 13 unit tests in `recon/payable_match.rs`, `tests/payable_matching.rs` against the `datagen-payments` answer key, and `payables-eval` (§12.4);
   - `tests/summary.rs`: `/summary` agrees with the run and the daily report, and follows workflow changes;
-  - the dashboard: 47 vitest tests: 13 on money formatting, 24 on labels and dates, 10 component tests of the pages against a fake API (§7.11);
+  - the dashboard: 52 vitest tests: 13 on money formatting, 24 on labels and dates, 15 component tests of the pages and their actions against a fake API (§7.11);
   - `invoice-eval`: 8 offline tests of its scoring and budget guard (§12.5).
 - **Counts (2026-12-09):** 130 Rust tests, 300 Python tests, 13 web tests.
 - **CI** (`.github/workflows/ci.yml`, on push to `main` and on PRs), four jobs (the first two below, plus *eval* (above) and *web*: `tsc`, oxlint, vitest, `vite build`):
@@ -1960,7 +1964,7 @@ A further rule could ignore confidence on a null head whose label isn't printed.
 
 - **Accuracy is measured on synthetic data only**, from a generator that shares the matcher's contract rules (§13).
 - **Scope:** CSV files only (no live gateway or bank APIs); one gateway format and one bank format; a single tenant (no merchants, users or permissions); no authentication on either API.
-- **The dashboard is read-only** (§7.11): approving, rejecting and resolving are done through the APIs. The planned next step adds them behind HTTP basic auth at nginx. It shows the latest run only, with no trend across runs, and lists exceptions in id order rather than by ₹ (sorting by amount needs a keyset on `(delta_paise, id)` in the API).
+- **The dashboard** (§7.11) has one shared sign-in with no roles and no sign-out, and basic auth needs HTTPS beyond a laptop. Line items can't be corrected there (the API accepts them). It shows the latest run only, with no trend across runs, and lists exceptions in id order rather than by ₹ (sorting by amount needs a keyset on `(delta_paise, id)` in the API).
 - **Next steps:** live gateway and bank feeds; authentication and per-merchant data; a double-entry ledger with export to Tally or Zoho Books; real (masked) invoices in the eval; marketplace settlements (Amazon, Flipkart).
 - **Extraction is measured on a local 7B model only** (decisions 38–39, §13). With the normalisation step, 99.3% of fields on the held-out set, but 56.7% of invoices still go to review:
   - 10 of 60 were sent by the model's own low confidence on a tax head the invoice doesn't print. Ignoring confidence on a null, unprinted head would fix it; it needs checking on a new seed, since it was found on the held-out set.

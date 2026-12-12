@@ -1,6 +1,6 @@
-// Typed reads of the two services, through the same-origin proxy (vite.config.ts in dev,
-// nginx.conf in the container). The dashboard only reads: approving and resolving stay in
-// the APIs, so there is no write path here to secure.
+// Typed calls to the two services, through the same-origin proxy (vite.config.ts in dev,
+// nginx.conf in the container). The proxy signs the user in and adds `X-Reviewer`, so no
+// request here names who is acting: the services take it from that header (decision 42).
 
 export const RECON = "/api/recon";
 export const EXTRACTOR = "/api/extractor";
@@ -98,6 +98,8 @@ export interface InvoiceDetail {
     grand_total_paise: number | null;
   };
   duplicate_of: number | null;
+  /** Oldest first: uploaded, corrected, approved, rejected, sent, … and who did it. */
+  events: { event: string; actor: string; detail: Record<string, unknown>; at: string }[];
   extraction: {
     model: string | null;
     latency_ms: number | null;
@@ -139,6 +141,7 @@ export interface ExceptionEvent {
   to_status: string;
   assignee: string | null;
   note: string | null;
+  actor: string | null;
   created_at: string;
 }
 
@@ -147,39 +150,76 @@ export interface History {
   events: ExceptionEvent[];
 }
 
-/** An HTTP failure, with the service's own message when it sent one. */
+/** An HTTP failure, with the service's own message when it sent one, and its JSON body. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly body?: unknown,
   ) {
     super(message);
   }
 }
 
-export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+async function request<T>(url: string, init: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(url, { signal, headers: { Accept: "application/json" } });
+    res = await fetch(url, init);
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new ApiError(0, "service unreachable");
   }
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
+    let body: unknown;
     try {
-      const body = await res.json();
+      body = await res.json();
       // recon-engine sends {error}; FastAPI sends {detail}.
-      const detail = body?.error ?? body?.detail;
+      const b = body as { error?: unknown; detail?: unknown } | null;
+      const detail = (b?.error ?? b?.detail) as string | { message?: unknown } | undefined;
       if (typeof detail === "string") message = detail;
       else if (typeof detail?.message === "string") message = detail.message;
+      // FastAPI's 422: a list of {msg} per invalid field.
+      else if (Array.isArray(detail) && typeof detail[0]?.msg === "string") message = detail[0].msg;
     } catch {
       // A proxy error page (502 when a service is down) isn't JSON; keep the status line.
     }
-    throw new ApiError(res.status, message);
+    throw new ApiError(res.status, message, body);
   }
   return (await res.json()) as T;
 }
+
+export const getJson = <T>(url: string, signal?: AbortSignal) =>
+  request<T>(url, { signal, headers: { Accept: "application/json" } });
+
+const sendJson = <T>(method: "POST" | "PATCH", url: string, body: unknown) =>
+  request<T>(url, {
+    method,
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+/** Who the proxy signed in: nginx answers /api/me in the container, Vite in development. */
+export const fetchMe = (signal?: AbortSignal) => getJson<{ user: string }>("/api/me", signal);
+
+export const approveInvoice = (id: number) =>
+  sendJson<InvoiceDetail>("POST", `${EXTRACTOR}/invoices/${id}/approve`, {});
+
+export const rejectInvoice = (id: number, reason: string) =>
+  sendJson<InvoiceDetail>("POST", `${EXTRACTOR}/invoices/${id}/reject`, { reason });
+
+/** Header field -> value (null: not printed). Sending a field's current value confirms it. */
+export const correctInvoice = (id: number, fields: Record<string, string | null>) =>
+  sendJson<InvoiceDetail>("PATCH", `${EXTRACTOR}/invoices/${id}`, { fields });
+
+export interface ExceptionChange {
+  status?: string;
+  assignee?: string;
+  note?: string;
+}
+
+export const changeException = (id: number, change: ExceptionChange) =>
+  sendJson<ExceptionRow>("PATCH", `${RECON}/exceptions/${id}`, change);
 
 export const fetchSummary = (signal?: AbortSignal) => getJson<Summary>(`${RECON}/summary`, signal);
 
