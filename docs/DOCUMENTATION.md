@@ -982,7 +982,7 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | extractor | GET | `/health` | Database reachability | none | `200` `{"status":"ok","database":"ok"}` or `503` |
 | extractor | POST | `/invoices` | Upload an invoice; extracts it inline with the LLM, validates, decides review | multipart `file` (PDF/JPEG/PNG by content, ≤ `MAX_INVOICE_MB`) | `201` invoice; `200` same file again (no new call); `413`, `415`; `503` + `Retry-After` LLM unavailable; `502` LLM misconfigured |
 | extractor | GET | `/invoices/{id}` | One invoice: fields, reasons, rule results, bill key, LLM usage and cost | none | `200`, `404` |
-| extractor | GET | `/invoices` | List / review queue | `?status=`, `?after_id=`, `?limit=` (default 50, max 200) | `200` `{items, next_after_id}`, `422` bad status |
+| extractor | GET | `/invoices` | List / review queue. Each item: id, status, file name, supplier GSTIN and name, invoice number, date, total, `duplicate_of`, and `reasons` as `{code, field}` pairs, problems with the bill (a failed rule, a duplicate) first, plus `reason_count`. Details are on `GET /invoices/{id}` | `?status=`, `?after_id=`, `?limit=` (default 50, max 200) | `200` `{items, next_after_id}`, `422` bad status |
 | extractor | PATCH | `/invoices/{id}` | Reviewer corrects or confirms fields; re-validated | JSON `{reviewer, fields: {name: value}, lines?}` | `200` invoice; `409` approved/rejected; `422` unknown field |
 | extractor | POST | `/invoices/{id}/approve` | Approve; writes the outbox row in the same transaction | JSON `{reviewer}` | `200`; `409` with the open reasons if anything is in doubt |
 | extractor | POST | `/invoices/{id}/reject` | Reject; releases the bill key | JSON `{reviewer, reason}` | `200`; `409` if not open |

@@ -175,13 +175,26 @@ async def fetch_invoice(conn, invoice_id: int) -> dict | None:
 
 
 async def list_invoices(conn, status: str | None, after_id: int, limit: int) -> list[dict]:
+    """One page of invoices for a queue. Each carries its supplier's name as read and its
+    review reasons as (code, field) pairs, so a list can say *why* without loading every
+    invoice; the details stay on GET /invoices/{id}. Problems with the bill (a failed rule,
+    a duplicate) come before doubts about the reading."""
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            """SELECT i.id, i.status, i.file_name, i.supplier_gstin, i.invoice_no_norm,
-                      i.invoice_date, i.grand_total_paise, i.duplicate_of,
-                      (SELECT count(*) FROM extractor.review_reasons r
-                       WHERE r.invoice_id = i.id) AS reason_count
+            """SELECT i.id, i.status, i.file_name, i.supplier_gstin,
+                      i.fields -> 'supplier_name' ->> 'value' AS supplier_name,
+                      i.invoice_no_norm, i.invoice_date, i.grand_total_paise, i.duplicate_of,
+                      coalesce(r.reasons, '[]'::jsonb) AS reasons,
+                      coalesce(jsonb_array_length(r.reasons), 0) AS reason_count
                FROM extractor.invoices i
+               LEFT JOIN LATERAL (
+                   SELECT jsonb_agg(
+                              jsonb_build_object('code', code, 'field', nullif(field, ''))
+                              ORDER BY code NOT IN ('rule_failed', 'duplicate_invoice'),
+                                       code, field
+                          ) AS reasons
+                   FROM extractor.review_reasons WHERE invoice_id = i.id
+               ) r ON true
                WHERE (%(status)s::text IS NULL OR i.status = %(status)s) AND i.id > %(after)s
                ORDER BY i.id
                LIMIT %(limit)s""",

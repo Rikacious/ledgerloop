@@ -394,6 +394,21 @@ def test_review_queue_is_keyset_paged(h) -> None:
     assert h.get("/invoices/999999").status_code == 404
 
 
+def test_queue_items_say_why_without_loading_each_invoice(h) -> None:
+    items = h.get("/invoices", status="needs_review", limit=200).json()["items"]
+    assert items
+    for item in items:
+        detail = h.get(f"/invoices/{item['id']}").json()
+        pairs = sorted((r["code"], r["field"] or None) for r in detail["reasons"])
+        assert sorted((r["code"], r["field"]) for r in item["reasons"]) == pairs
+        assert item["reason_count"] == len(pairs)
+        name = (detail["fields"] or {}).get("supplier_name", {}).get("value")
+        assert item["supplier_name"] == name
+        # Problems with the bill come first.
+        tones = [r["code"] in ("rule_failed", "duplicate_invoice") for r in item["reasons"]]
+        assert tones == sorted(tones, reverse=True)
+
+
 def test_migrations_apply_once_under_concurrency_and_refuse_edits(h, tmp_path) -> None:
     """Two replicas starting at once on an empty database: the advisory lock makes one apply
     every file and the other find nothing left to do."""
