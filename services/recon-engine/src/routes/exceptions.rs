@@ -20,7 +20,8 @@ pub struct ListParams {
     /// Only for `GET /exceptions`; defaults to the latest succeeded run.
     pub run_id: Option<i64>,
     pub kind: Option<String>,
-    /// Workflow status: open, in_review, resolved, ignored.
+    /// Workflow status: open, in_review, resolved, ignored; several separated by commas
+    /// (`open,in_review` is everything still at risk).
     pub status: Option<String>,
     /// Page size (default 1,000, max 10,000).
     pub limit: Option<i64>,
@@ -40,13 +41,17 @@ pub async fn list_page(
         .map(str::parse::<ExceptionKind>)
         .transpose()
         .map_err(ApiError::Unprocessable)?;
-    if let Some(status) = &params.status {
-        workflow::check_status(status).map_err(ApiError::Unprocessable)?;
-    }
-    let filter = ExceptionFilter {
-        kind,
-        status: params.status.clone(),
-    };
+    let statuses = params
+        .status
+        .as_deref()
+        .map(|list| {
+            list.split(',')
+                .map(|s| workflow::check_status(s).map(|()| s.to_owned()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(ApiError::Unprocessable)?;
+    let filter = ExceptionFilter { kind, statuses };
     let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     store::list_exceptions(
         &state.pool,

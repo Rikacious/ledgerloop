@@ -84,6 +84,18 @@ async fn a_resolved_status_survives_the_next_run(pool: PgPool) {
         open.len() as i64,
         second["exceptions_total"].as_i64().unwrap() - 1
     );
+    // Several statuses, comma-separated: any of them matches.
+    let either = all_pages(
+        &pool,
+        "/exceptions?status=open,resolved&limit=7",
+        "exceptions",
+        "next_after_id",
+        "after_id",
+    )
+    .await;
+    assert_eq!(either.len(), open.len() + 1);
+    let (_, at_risk) = get(&pool, "/exceptions?status=in_review,resolved").await;
+    assert_eq!(at_risk["exceptions"].as_array().unwrap().len(), 1);
     // The run-scoped list joins the same state.
     let (_, old) = get(
         &pool,
@@ -168,6 +180,8 @@ async fn invalid_changes_and_filters_are_rejected(pool: PgPool) {
     let (status, _) = patch_json(&pool, "/exceptions/999999", r#"{"status": "resolved"}"#).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = get(&pool, "/exceptions?status=done").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = get(&pool, "/exceptions?status=open,done").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM exception_events")
         .fetch_one(&pool)

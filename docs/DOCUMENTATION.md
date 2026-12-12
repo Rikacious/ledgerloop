@@ -995,7 +995,7 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | recon | GET | `/recon-runs/{id}/exceptions` | A run's exceptions, in id order | `?kind=`, `?limit=` (default 1,000, max 10,000), `?after_id=` | `200` page, `404` run, `422` unknown kind |
 | recon | POST | `/reconciliations` | Queue a reconciliation run as a background job | optional JSON `{"as_of"}` | `202` `{job_id, status}` |
 | recon | GET | `/jobs/{id}` | A job's status, attempts, last error and result (`result.run_id`) | none | `200`, `404` |
-| recon | GET | `/exceptions` | The latest (or a given) run's exceptions with workflow status | `?run_id=`, `?kind=`, `?status=`, `?limit=`, `?after_id=` | `200` `{run_id, exceptions, next_after_id}`; `404` no run yet |
+| recon | GET | `/exceptions` | The latest (or a given) run's exceptions with workflow status | `?run_id=`, `?kind=`, `?status=` (one or several, comma-separated), `?limit=`, `?after_id=` | `200` `{run_id, exceptions, next_after_id}`; `404` no run yet |
 | recon | PATCH | `/exceptions/{id}` | Change workflow status, assignee or note (§7.5) | JSON `{status?, assignee?, note?}` | `200` exception; `409` invalid transition |
 | recon | GET | `/exceptions/{id}/events` | The exception key's status history | none | `200` `{exception_key, events}`, `404` |
 | recon | GET | `/matches` | A run's order, batch or payable matches | `?type=` (required), `?run_id=`, `?date_from=`, `?date_to=`, `?limit=`, `?after=` | `200` `{run_id, type, matches, next_after}` |
@@ -1106,7 +1106,7 @@ Real response, from compose with two workers on the 100k dataset (2026-12-08):
 }
 ```
 
-**`GET /exceptions`** lists a run's exceptions with their workflow status: `run_id` (default: the latest succeeded run; `404` if there is none), `kind`, `status`, `limit` (default 1,000, max 10,000), and the keyset cursor `after_id` / `next_after_id`. Each exception has the §7.5 fields plus `business_date`, `status` and `assignee`. `GET /recon-runs/{id}/exceptions` takes the same filters. **`PATCH /exceptions/{id}`** changes the status (§7.5) and returns the updated exception; **`GET /exceptions/{id}/events`** returns `{exception_key, events: [{id, from_status, to_status, assignee, note, created_at}]}`.
+**`GET /exceptions`** lists a run's exceptions with their workflow status: `run_id` (default: the latest succeeded run; `404` if there is none), `kind`, `status` (one status, or several separated by commas: `status=open,in_review` is everything still at risk, the same set `/summary` totals as `at_risk`; an unknown one anywhere in the list is `422`), `limit` (default 1,000, max 10,000), and the keyset cursor `after_id` / `next_after_id`. Each exception has the §7.5 fields plus `business_date`, `status` and `assignee`. `GET /recon-runs/{id}/exceptions` takes the same filters. **`PATCH /exceptions/{id}`** changes the status (§7.5) and returns the updated exception; **`GET /exceptions/{id}/events`** returns `{exception_key, events: [{id, from_status, to_status, assignee, note, created_at}]}`.
 
 ```sh
 curl "http://localhost:8080/exceptions?status=open&kind=excess_fee"

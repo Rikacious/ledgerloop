@@ -134,8 +134,8 @@ pub(crate) use exception_select;
 #[derive(Debug, Default)]
 pub struct ExceptionFilter {
     pub kind: Option<ExceptionKind>,
-    /// Workflow status (`open`, `in_review`, `resolved`, `ignored`).
-    pub status: Option<String>,
+    /// Workflow statuses (`open`, `in_review`, `resolved`, `ignored`); any of them matches.
+    pub statuses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -712,14 +712,14 @@ pub async fn list_exceptions(
     let mut exceptions: Vec<StoredException> = sqlx::query_as(concat!(
         exception_select!(),
         "WHERE e.run_id = $1 AND e.id > $2 AND ($3::text IS NULL OR e.kind = $3)
-           AND ($4::text IS NULL OR coalesce(s.status, 'open') = $4)
+           AND ($4::text[] IS NULL OR coalesce(s.status, 'open') = ANY($4))
          ORDER BY e.id
          LIMIT $5"
     ))
     .bind(run_id)
     .bind(after_id)
     .bind(filter.kind.map(ExceptionKind::as_str))
-    .bind(filter.status.as_deref())
+    .bind(filter.statuses.as_deref())
     .bind(limit + 1)
     .fetch_all(pool)
     .await?;
