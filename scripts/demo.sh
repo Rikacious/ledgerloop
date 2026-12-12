@@ -32,6 +32,22 @@ EXTRACTOR=http://localhost:8090
 WEB=http://localhost:3000
 OUT=data/demo
 
+# The dashboard's one sign-in (decision 42): from the environment, else .env, else made up
+# for this run and printed at the end. compose passes both to the web container.
+env_file_value() { # env_file_value <name>: its value in .env, if any
+  if [ -f .env ]; then sed -n "s/^$1=//p" .env | tail -n 1; fi
+}
+DASHBOARD_USER=${DASHBOARD_USER:-$(env_file_value DASHBOARD_USER)}
+export DASHBOARD_USER=${DASHBOARD_USER:-reviewer}
+DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-$(env_file_value DASHBOARD_PASSWORD)}
+password_made_up=
+if [ -z "$DASHBOARD_PASSWORD" ]; then
+  DASHBOARD_PASSWORD=$(od -An -tx1 -N9 /dev/urandom | tr -d ' \n')
+  password_made_up=1
+fi
+export DASHBOARD_PASSWORD
+SIGN_IN=(-u "$DASHBOARD_USER:$DASHBOARD_PASSWORD")
+
 step_start=$SECONDS
 step() { # step <title>: print the previous step's time, then the new title
   if [ -n "${current:-}" ]; then echo "   ($((SECONDS - step_start)) s)"; fi
@@ -44,9 +60,9 @@ json() { # json <python expression over `d`>: evaluate on the JSON read from std
   uv run --no-sync python -c "import json, sys; d = json.load(sys.stdin); print($1)"
 }
 
-wait_for() { # wait_for <url> <name>
+wait_for() { # wait_for <url> <name> [curl options]
   for _ in $(seq 1 120); do
-    if curl -fsS "$1" >/dev/null 2>&1; then return 0; fi
+    if curl -fsS "${@:3}" "$1" >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
   echo "error: $2 did not become healthy at $1" >&2
@@ -86,7 +102,7 @@ step "starting the stack (extractor in fake mode: no LLM calls)"
 EXTRACTOR_FAKE_DIR=/$OUT/invoices docker compose up --build -d api worker extractor web
 wait_for "$RECON/health" api
 wait_for "$EXTRACTOR/health" extractor
-wait_for "$WEB/" web
+wait_for "$WEB/" web "${SIGN_IN[@]}"
 already=$(psql_scalar "SELECT (SELECT count(*) FROM imports) + (SELECT count(*) FROM payables)")
 if [ "$already" != 0 ]; then
   echo "error: the demo database already holds data; run 'bash scripts/demo.sh --reset'" >&2
@@ -152,7 +168,7 @@ fi
 echo "   ($((SECONDS - step_start)) s)"
 
 echo
-SUMMARY=$(curl -fsS "$WEB/api/recon/summary") uv run --no-sync python - <<'PY'
+SUMMARY=$(curl -fsS "${SIGN_IN[@]}" "$WEB/api/recon/summary") uv run --no-sync python - <<'PY'
 import json, os
 
 s = json.loads(os.environ["SUMMARY"])
@@ -165,4 +181,10 @@ print(f"  open exceptions: {s['at_risk']['count']}, Rs {rupees:,}.{paise:02d} at
 PY
 echo
 echo "Dashboard: $WEB"
+if [ -n "$password_made_up" ]; then
+  echo "Sign in as $DASHBOARD_USER, password $DASHBOARD_PASSWORD (made up for this run;"
+  echo "  set DASHBOARD_PASSWORD in .env to keep one)"
+else
+  echo "Sign in as $DASHBOARD_USER, with DASHBOARD_PASSWORD"
+fi
 echo "Total: $SECONDS s. Stop it with: docker compose -p $COMPOSE_PROJECT_NAME down (add -v to delete its data)"

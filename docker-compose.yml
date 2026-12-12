@@ -98,6 +98,10 @@ services:
     image: ledgerloop/web
     ports:
       - "3000:80"
+    environment:
+      # The dashboard's one sign-in (decision 42). With no password the container exits.
+      DASHBOARD_USER: ${DASHBOARD_USER:-reviewer}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
     depends_on:
       - api
 
