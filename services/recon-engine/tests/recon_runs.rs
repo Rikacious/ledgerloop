@@ -184,3 +184,30 @@ async fn bad_requests_are_rejected(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[sqlx::test]
+async fn lists_recent_runs_newest_first(pool: PgPool) {
+    let (status, empty) = get(&pool, "/recon-runs").await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["items"], serde_json::json!([]));
+
+    import_fixtures(&pool).await;
+    let (_, first) = post_run(&pool, r#"{"as_of": "2026-11-02"}"#).await;
+    let (_, second) = post_run(&pool, "").await;
+
+    let (status, page) = get(&pool, "/recon-runs?limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let newest = &page["items"][0];
+    assert_eq!(newest["id"], second["id"]);
+    assert_eq!(newest["status"], "succeeded");
+    assert_eq!(newest["orders_matched"], second["orders_matched"]);
+    assert_eq!(newest["exceptions_total"], second["exceptions_total"]);
+    assert_eq!(page["next_before_id"], second["id"]);
+
+    let (_, rest) = get(&pool, &format!("/recon-runs?before_id={}", second["id"])).await;
+    let items = rest["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], first["id"]);
+    assert_eq!(items[0]["as_of"], "2026-11-02");
+    assert!(rest["next_before_id"].is_null());
+}

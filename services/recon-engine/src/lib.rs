@@ -46,10 +46,15 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/imports",
             // Only uploads get the large limit; every other route keeps axum's 2 MB default.
-            post(routes::imports::create).layer(DefaultBodyLimit::max(state.max_upload_bytes)),
+            post(routes::imports::create)
+                .layer(DefaultBodyLimit::max(state.max_upload_bytes))
+                .get(routes::imports::list),
         )
         .route("/imports/{id}", get(routes::imports::get))
-        .route("/recon-runs", post(routes::recon_runs::create))
+        .route(
+            "/recon-runs",
+            post(routes::recon_runs::create).get(routes::recon_runs::list),
+        )
         .route("/recon-runs/{id}", get(routes::recon_runs::get))
         .route(
             "/recon-runs/{id}/exceptions",

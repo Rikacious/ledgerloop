@@ -1,4 +1,4 @@
-//! `POST /imports` (multipart upload) and `GET /imports/{id}`.
+//! `POST /imports` (multipart upload), `GET /imports` (recent imports) and `GET /imports/{id}`.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -8,10 +8,12 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::importer::{self, ImportSummary, NewImport};
+use crate::importer::{self, ImportPage, ImportSummary, NewImport};
 use crate::ingest::ImportKind;
 
 const MAX_ERROR_LIMIT: i64 = 10_000;
+const DEFAULT_PAGE: i64 = 25;
+const MAX_PAGE: i64 = 100;
 
 /// Multipart fields: `kind` (orders | settlements | bank), `file`, and `account_ref`
 /// (bank only). Returns 201 for a new import, 200 when the same file was imported before.
@@ -81,4 +83,23 @@ pub async fn get(
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("import {id} not found")))
+}
+
+#[derive(Deserialize)]
+pub struct ListParams {
+    /// Return imports older than this id (the previous page's `next_before_id`).
+    before_id: Option<i64>,
+    /// Page size (default 25, max 100).
+    limit: Option<i64>,
+}
+
+/// `GET /imports`: recent imports, newest first, without their row errors.
+pub async fn list(
+    State(state): State<AppState>,
+    Query(params): Query<ListParams>,
+) -> Result<Json<ImportPage>, ApiError> {
+    let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    Ok(Json(
+        importer::list_imports(&state.pool, params.before_id, limit).await?,
+    ))
 }

@@ -691,6 +691,66 @@ pub async fn get_run(pool: &PgPool, id: i64) -> Result<Option<RunSummary>, sqlx:
     }))
 }
 
+/// One run in `GET /recon-runs`: the run's own counts, without the per-kind exception totals
+/// (those need a query per run; `GET /recon-runs/{id}` has them).
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct RunBrief {
+    pub id: i64,
+    pub job_id: Option<i64>,
+    pub status: String,
+    pub as_of: NaiveDate,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub elapsed_ms: Option<i64>,
+    pub error: Option<String>,
+    pub orders_matched: i32,
+    pub orders_unmatched: i32,
+    pub batches_matched: i32,
+    pub batches_unmatched: i32,
+    pub payables_matched: i32,
+    pub payables_unmatched: i32,
+    pub exceptions_total: i32,
+}
+
+/// One page of `GET /recon-runs`, newest first.
+#[derive(Debug, Serialize)]
+pub struct RunPage {
+    pub items: Vec<RunBrief>,
+    /// Pass as `before_id` to get the next (older) page; `null` on the last page.
+    pub next_before_id: Option<i64>,
+}
+
+/// `GET /recon-runs`: newest first, keyset on `id < before_id`, every status (a failed run
+/// is worth seeing). Fetches one extra row to know whether there is a next page.
+pub async fn list_runs(
+    pool: &PgPool,
+    before_id: Option<i64>,
+    limit: i64,
+) -> Result<RunPage, sqlx::Error> {
+    let mut items: Vec<RunBrief> = sqlx::query_as(
+        "SELECT id, job_id, status, as_of, started_at, finished_at, elapsed_ms, error,
+                orders_matched, orders_unmatched, batches_matched, batches_unmatched,
+                payables_matched, payables_unmatched, exceptions_total
+         FROM recon_runs WHERE ($1::int8 IS NULL OR id < $1) ORDER BY id DESC LIMIT $2",
+    )
+    .bind(before_id)
+    .bind(limit + 1)
+    .fetch_all(pool)
+    .await?;
+    let page = usize::try_from(limit).unwrap_or(0);
+    let more = items.len() > page;
+    items.truncate(page);
+    let next_before_id = if more {
+        items.last().map(|r| r.id)
+    } else {
+        None
+    };
+    Ok(RunPage {
+        items,
+        next_before_id,
+    })
+}
+
 /// One page of a run's exceptions in id order (keyset pagination: `id > after_id`), so
 /// pages stay stable and cheap however deep the client goes. `None` if the run doesn't exist.
 pub async fn list_exceptions(

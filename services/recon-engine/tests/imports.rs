@@ -381,3 +381,45 @@ async fn concurrent_overlapping_imports_both_succeed(pool: PgPool) {
     let valid = data_rows(&fixture("orders.csv")) - malformed_lines("orders.csv").len() as u64;
     assert_eq!(stored as u64, valid);
 }
+
+#[sqlx::test]
+async fn lists_recent_imports_newest_first_a_page_at_a_time(pool: PgPool) {
+    let (status, empty) = get(&pool, "/imports").await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["items"], serde_json::json!([]));
+    assert!(empty["next_before_id"].is_null());
+
+    let mut ids = Vec::new();
+    for upload in [
+        Upload::new("orders", "orders.csv", fixture("orders.csv")),
+        Upload::new("settlements", "settlements.csv", fixture("settlements.csv")),
+        Upload::new("bank", "bank.csv", fixture("bank.csv")).account("ACC-0001"),
+    ] {
+        let (status, json) = post(&pool, &upload).await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        ids.push(json["id"].as_i64().unwrap());
+    }
+
+    let (status, page) = get(&pool, "/imports?limit=2").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    let got: Vec<i64> = items.iter().map(|i| i["id"].as_i64().unwrap()).collect();
+    assert_eq!(got, vec![ids[2], ids[1]]);
+    assert_eq!(items[0]["kind"], "bank");
+    assert_eq!(items[0]["account_ref"], "ACC-0001");
+    assert!(
+        items[0].get("errors").is_none(),
+        "the list leaves out row errors"
+    );
+    assert_eq!(page["next_before_id"], ids[1]);
+
+    let (_, rest) = get(&pool, &format!("/imports?limit=2&before_id={}", ids[1])).await;
+    let got: Vec<i64> = rest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(got, vec![ids[0]]);
+    assert!(rest["next_before_id"].is_null());
+}

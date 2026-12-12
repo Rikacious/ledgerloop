@@ -71,18 +71,27 @@ pub struct ImportSummary {
     pub errors_truncated: bool,
 }
 
-#[derive(sqlx::FromRow)]
-struct ImportRecord {
-    id: i64,
-    kind: String,
-    file_name: String,
-    account_ref: Option<String>,
-    rows_total: i32,
-    rows_inserted: i32,
-    rows_duplicate: i32,
-    rows_rejected: i32,
-    elapsed_ms: Option<i64>,
-    created_at: DateTime<Utc>,
+/// One `imports` row: its counts without the row errors. Also the item of `GET /imports`.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ImportRecord {
+    pub id: i64,
+    pub kind: String,
+    pub file_name: String,
+    pub account_ref: Option<String>,
+    pub rows_total: i32,
+    pub rows_inserted: i32,
+    pub rows_duplicate: i32,
+    pub rows_rejected: i32,
+    pub elapsed_ms: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One page of `GET /imports`, newest first.
+#[derive(Debug, Serialize)]
+pub struct ImportPage {
+    pub items: Vec<ImportRecord>,
+    /// Pass as `before_id` to get the next (older) page; `null` on the last page.
+    pub next_before_id: Option<i64>,
 }
 
 /// The `imports` columns read into [`ImportRecord`]. A macro rather than a `const` so it can
@@ -268,6 +277,36 @@ pub async fn get_import(
     };
     let errors = load_errors(pool, id, error_limit).await?;
     Ok(Some(build_summary(record, false, errors)))
+}
+
+/// `GET /imports`: newest first, keyset on `id < before_id` so a page stays stable while
+/// new files arrive at the top. Fetches one extra row to know whether there is a next page.
+pub async fn list_imports(
+    pool: &PgPool,
+    before_id: Option<i64>,
+    limit: i64,
+) -> Result<ImportPage, sqlx::Error> {
+    let mut items: Vec<ImportRecord> = sqlx::query_as(concat!(
+        "SELECT ",
+        record_columns!(),
+        " FROM imports WHERE ($1::int8 IS NULL OR id < $1) ORDER BY id DESC LIMIT $2"
+    ))
+    .bind(before_id)
+    .bind(limit + 1)
+    .fetch_all(pool)
+    .await?;
+    let page = usize::try_from(limit).unwrap_or(0);
+    let more = items.len() > page;
+    items.truncate(page);
+    let next_before_id = if more {
+        items.last().map(|r| r.id)
+    } else {
+        None
+    };
+    Ok(ImportPage {
+        items,
+        next_before_id,
+    })
 }
 
 async fn find_by_hash(

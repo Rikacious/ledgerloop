@@ -1,4 +1,5 @@
-//! `POST /recon-runs`, `GET /recon-runs/{id}` and `GET /recon-runs/{id}/exceptions`.
+//! `POST /recon-runs`, `GET /recon-runs`, `GET /recon-runs/{id}` and
+//! `GET /recon-runs/{id}/exceptions`.
 //!
 //! `POST /recon-runs` runs synchronously inside the request: a shortcut for development and
 //! tests. The production path is `POST /reconciliations`, which queues a background job that
@@ -11,10 +12,13 @@ use axum::http::StatusCode;
 use chrono::NaiveDate;
 use serde::Deserialize;
 
-use super::exceptions::{ListParams, list_page};
+use super::exceptions::{self, list_page};
 use crate::AppState;
 use crate::error::ApiError;
-use crate::recon::store::{self, ExceptionPage, RunSummary};
+use crate::recon::store::{self, ExceptionPage, RunPage, RunSummary};
+
+const DEFAULT_PAGE: i64 = 25;
+const MAX_PAGE: i64 = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +44,25 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
+#[derive(Deserialize)]
+pub struct ListParams {
+    /// Return runs older than this id (the previous page's `next_before_id`).
+    before_id: Option<i64>,
+    /// Page size (default 25, max 100).
+    limit: Option<i64>,
+}
+
+/// `GET /recon-runs`: recent runs of every status, newest first.
+pub async fn list(
+    State(state): State<AppState>,
+    Query(params): Query<ListParams>,
+) -> Result<Json<RunPage>, ApiError> {
+    let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    Ok(Json(
+        store::list_runs(&state.pool, params.before_id, limit).await?,
+    ))
+}
+
 pub async fn get(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -55,7 +78,7 @@ pub async fn get(
 pub async fn exceptions(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Query(params): Query<ListParams>,
+    Query(params): Query<exceptions::ListParams>,
 ) -> Result<Json<ExceptionPage>, ApiError> {
     list_page(&state, id, &params).await
 }

@@ -77,14 +77,14 @@ Week 0 (infrastructure only; no business features yet):
 Week 1:
 
 - Synthetic data generator (`tools/datagen`): orders, gateway settlement report and bank statement in realistic Indian formats. It injects 7 anomaly types at configurable rates, writes `ground_truth.csv` and adds malformed rows listed in `malformed.csv`. Seeded and reproducible ([§12.1](#121-synthetic-data-generator-toolsdatagen)).
-- Idempotent import (`POST /imports`, `GET /imports/{id}`):
+- Idempotent import (`POST /imports`, `GET /imports`, `GET /imports/{id}`):
   - an exact re-upload creates nothing (file SHA-256);
   - overlapping files are deduplicated by natural key;
   - malformed rows are reported with line, raw text and reason, and never stop the import ([§7.1](#71-ingestion)).
 
 Week 2:
 
-- Reconciliation runs (`POST /recon-runs`, `GET /recon-runs/{id}`, `GET /recon-runs/{id}/exceptions`): orders are matched to settlement lines and settlement batches to bank rows (by UTR, or by amount and date when the UTR is missing), and fees are checked against the contract. Every problem becomes an exception with a kind, a severity and the ₹ at stake ([§7.2](#72-matching-engine), [§7.5](#75-exceptions-workflow)).
+- Reconciliation runs (`POST /recon-runs`, `GET /recon-runs`, `GET /recon-runs/{id}`, `GET /recon-runs/{id}/exceptions`): orders are matched to settlement lines and settlement batches to bank rows (by UTR, or by amount and date when the UTR is missing), and fees are checked against the contract. Every problem becomes an exception with a kind, a severity and the ₹ at stake ([§7.2](#72-matching-engine), [§7.5](#75-exceptions-workflow)).
 
 Week 3:
 
@@ -999,8 +999,10 @@ The severity follows §7.5's thresholds. `unexplained_debit` is at least medium,
 | recon | POST | `/payables` | Receive an approved purchase invoice (from the extractor's outbox); idempotent on (supplier GSTIN, FY, invoice number) | JSON `{supplier_gstin, supplier_name, invoice_no, invoice_date, financial_year, total_paise, taxable_paise?, source_invoice_id}` | `201` payable; `200` same payable again; `409` `{error, differing_fields, existing}`; `422` invalid, with every problem |
 | recon | GET | `/payables` | List payables in id order | `?supplier_gstin=`, `?after_id=`, `?limit=` (default 100, max 1,000) | `200` `{payables, next_after_id}` |
 | recon | POST | `/imports` | Upload an orders / settlements / bank file (idempotent) | multipart: `kind`, `file`, `account_ref` (bank only) | `201` new import, `200` same file again; import summary |
+| recon | GET | `/imports` | Recent imports, newest first, without row errors | `?before_id=`, `?limit=` (default 25, max 100) | `200` `{items, next_before_id}` |
 | recon | GET | `/imports/{id}` | Import counts and rejected rows | `?limit=N` row errors (default 100, max 10,000) | `200` import summary, `404` |
 | recon | POST | `/recon-runs` | Run a reconciliation over everything imported (synchronous in week 2) | optional JSON `{"as_of": "YYYY-MM-DD"}` | `201` run summary, `422` bad body |
+| recon | GET | `/recon-runs` | Recent runs of every status, newest first | `?before_id=`, `?limit=` (default 25, max 100) | `200` `{items, next_before_id}` |
 | recon | GET | `/recon-runs/{id}` | A run's status, counts and exceptions per kind | none | `200` run summary, `404` |
 | recon | GET | `/recon-runs/{id}/exceptions` | A run's exceptions, in id order | `?kind=`, `?limit=` (default 1,000, max 10,000), `?after_id=` | `200` page, `404` run, `422` unknown kind |
 | recon | POST | `/reconciliations` | Queue a reconciliation run as a background job | optional JSON `{"as_of"}` | `202` `{job_id, status}` |
@@ -1058,6 +1060,8 @@ Real response from the 100k benchmark (run 3, 2026-12-07); the `errors` list is 
 | 422 | Unknown kind; wrong header for the kind; empty file; `account_ref` missing for bank or given for another kind |
 
 **`GET /imports/{id}`** returns the same summary, with `duplicate_file: false` and up to `limit` row errors in line order.
+
+**`GET /imports`** and **`GET /recon-runs`** list the newest first, for the dashboard's Data page. They page with a keyset cursor going backwards: pass the previous page's `next_before_id` as `before_id` (`null` on the last page), so a page doesn't shift when a new import or run arrives at the top. An import item is the summary without `duplicate_file`, `errors` and `errors_truncated`. A run item has the run summary's fields except the subset counters, `bank_rows_unmatched` and `exceptions_by_kind`, which would cost a query per run; `GET /recon-runs/{id}` has them.
 
 **`POST /recon-runs`** loads all imported rows in one consistent snapshot, runs the matcher (§7.2) and stores the matches and exceptions under a new run id (decision 13). The body is optional; `as_of` defaults to the latest bank value date. If the matcher or the write fails, the run is kept with `status: "failed"` and its `error`, and the request returns `500`.
 
@@ -1341,7 +1345,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Database tests (Rust):**
   - `tests/schema.rs` checks that the `CHECK` and `UNIQUE` constraints reject bad rows;
   - `tests/parse_fixtures.rs` checks that the committed fixtures parse with exactly the rejected lines listed in their `malformed.csv`;
-  - `tests/imports.rs` runs the import end to end: counts, re-import, overlap dedup, paged errors, 413.
+  - `tests/imports.rs` runs the import end to end: counts, re-import, overlap dedup, paged errors, 413, and the recent-imports list (newest first, `before_id` paging).
 - **Fixtures:** `services/recon-engine/tests/fixtures/small/`, generated with `uv run datagen --orders 600 --days 30 --seed 7 --malformed-rate 0.03` and committed. They're synthetic and small.
 - **Python:** pytest across the uv workspace (`tools/`, `services/`), with importlib import mode. datagen tests cover:
   - money helpers;
@@ -1358,7 +1362,7 @@ To keep a benchmark database intact, point a second API at its own database, e.g
 - **Shared test helpers:** `tests/common/mod.rs` (fixture files, multipart uploads, JSON requests).
 - **Jobs (Rust, real Postgres):** `tests/jobs.rs` covers concurrent claims, lease expiry and fencing, backoff and the last attempt, reaping, crash recovery of an abandoned run, and the endpoints (§7.6).
 - **Matcher (Rust, no database):** unit tests per exception kind and per matching pass, four proptests (`tests/matcher_props.rs`, including meet-in-the-middle vs brute force) and fixture tests reproducing `ground_truth.csv` exactly on two fixture sets, plus `payouts.csv` groupings on `sweeps` (`tests/matcher_fixtures.rs`). See §7.2 and §7.3.
-- **Runs API (Rust):** `tests/recon_runs.rs` imports the fixtures through the router, runs a reconciliation and checks the counts per kind, stable exception keys across runs, paging, `as_of` and the error statuses.
+- **Runs API (Rust):** `tests/recon_runs.rs` imports the fixtures through the router, runs a reconciliation and checks the counts per kind, stable exception keys across runs, paging, `as_of`, the error statuses, and the recent-runs list.
 - **Eval (Python):** `tools/eval/tests` checks the scoring rules (TP/FP/FN, wrong kind, duplicate exceptions, n/a cases).
 - **End-to-end accuracy in CI:** the `eval` job builds the API, runs `scripts/eval_smoke.sh` against a fresh Postgres and puts the precision/recall table in the job summary. It fails on errors, not on scores (no threshold yet).
 - **Counts (2026-12-07):** 61 Rust tests, 60 Python tests.
