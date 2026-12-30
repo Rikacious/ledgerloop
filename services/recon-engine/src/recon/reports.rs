@@ -327,7 +327,11 @@ pub async fn daily(
         .map(|mut d| {
             let eligible = d.orders.eligible + d.batches.eligible;
             let matched = d.orders.matched + d.batches.matched;
-            d.auto_match_rate = (eligible > 0).then(|| matched as f64 / eligible as f64);
+            d.auto_match_rate = if eligible > 0 {
+                Some(matched as f64 / eligible as f64)
+            } else {
+                None
+            };
             d
         })
         .collect();
